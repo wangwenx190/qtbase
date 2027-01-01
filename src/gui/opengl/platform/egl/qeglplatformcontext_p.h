@@ -19,7 +19,7 @@
 #include <qpa/qplatformwindow.h>
 #include <qpa/qplatformopenglcontext.h>
 #include <QtCore/qvariant.h>
-#include <QtGui/private/qt_egl_p.h>
+#include <QtGui/private/qeglapi_p.h>
 #include <QtGui/private/qopenglcontext_p.h>
 
 QT_BEGIN_NAMESPACE
@@ -34,11 +34,13 @@ public:
     Q_DECLARE_FLAGS(Flags, Flag)
 
     QEGLPlatformContext(const QSurfaceFormat &format, QPlatformOpenGLContext *share, EGLDisplay display,
-                        EGLConfig *config = nullptr, Flags flags = { });
+                        EGLConfig *config = nullptr, Flags flags = { },
+                        const QEglApi &egl = QEglApi::system());
 
     template <typename T>
     static QOpenGLContext *createFrom(EGLContext context, EGLDisplay contextDisplay,
-            EGLDisplay platformDisplay, QOpenGLContext *shareContext)
+            EGLDisplay platformDisplay, QOpenGLContext *shareContext,
+            const QEglApi &egl = QEglApi::system())
     {
         if (!context)
             return nullptr;
@@ -54,6 +56,7 @@ public:
         auto *resultingContext = new QOpenGLContext;
         auto *contextPrivate = QOpenGLContextPrivate::get(resultingContext);
         auto *platformContext = new T;
+        platformContext->m_egl = &egl;
         platformContext->adopt(context, contextDisplay, shareHandle);
         contextPrivate->adopt(platformContext);
         return resultingContext;
@@ -83,6 +86,7 @@ public:
 
 protected:
     QEGLPlatformContext() {} // For adoption
+    const QEglApi &egl() const { return *m_egl; }
     virtual EGLSurface eglSurfaceForPlatformSurface(QPlatformSurface *surface) = 0;
     virtual EGLSurface createTemporaryOffscreenSurface();
     virtual void destroyTemporaryOffscreenSurface(EGLSurface surface);
@@ -91,6 +95,7 @@ protected:
 
 private:
     QList<EGLint> buildContextAttributes(const QSurfaceFormat &format);
+    EGLContext nativeShareContext(QPlatformOpenGLContext *share) const;
     void adopt(EGLContext context, EGLDisplay display, QPlatformOpenGLContext *shareContext);
     void updateFormatFromGL();
 
@@ -98,10 +103,11 @@ private:
     bool hasExtension(const char *name);
 #endif
 
-    EGLContext m_eglContext;
-    EGLContext m_shareContext;
-    EGLDisplay m_eglDisplay;
-    EGLConfig m_eglConfig;
+    const QEglApi *m_egl = &QEglApi::system();
+    EGLContext m_eglContext = EGL_NO_CONTEXT;
+    EGLContext m_shareContext = EGL_NO_CONTEXT;
+    EGLDisplay m_eglDisplay = EGL_NO_DISPLAY;
+    EGLConfig m_eglConfig = nullptr;
     QSurfaceFormat m_format;
     EGLenum m_api;
     int m_swapInterval = -1;

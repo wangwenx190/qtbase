@@ -378,6 +378,7 @@ private slots:
     void metaMethod();
     void metaMethodNoMacro();
 
+    void generatedNameIndex();
     void indexOfMethod_data();
     void indexOfMethod();
 
@@ -2941,6 +2942,26 @@ void tst_QMetaObject::metaMethodNoMacro()
     QVERIFY(sl13.invoke(&obj, qReturnArg(returnValue), argument));
     QCOMPARE(returnValue, argument);
     QCOMPARE(obj.slotResult, QString("sl13"));
+}
+
+void tst_QMetaObject::generatedNameIndex()
+{
+    const auto &mo = staticMetaObject;
+    QVERIFY(mo.d.extradata);
+    for (int i = mo.propertyOffset(); i < mo.propertyCount(); ++i)
+        QCOMPARE(mo.indexOfProperty(mo.property(i).name()), i);
+    for (int i = mo.methodOffset(); i < mo.methodCount(); ++i) {
+        const auto method = mo.method(i);
+        const QByteArray signature = method.methodSignature();
+        QCOMPARE(mo.indexOfMethod(signature), i);
+        QCOMPARE(mo.indexOfSignal(signature), method.methodType() == QMetaMethod::Signal ? i : -1);
+        QCOMPARE(mo.indexOfSlot(signature), method.methodType() == QMetaMethod::Slot ? i : -1);
+    }
+    QCOMPARE(mo.indexOfProperty("objectName"), QObject::staticMetaObject.indexOfProperty("objectName"));
+    QCOMPARE(mo.indexOfSignal("destroyed()"), QObject::staticMetaObject.indexOfSignal("destroyed()"));
+    QCOMPARE(mo.indexOfProperty("value13"), -1);
+    QCOMPARE(mo.indexOfSlot("value6Changed()"), -1);
+    QCOMPARE(mo.indexOfMethod("generatedNameIndex(int)"), -1);
 }
 
 void tst_QMetaObject::indexOfMethod_data()

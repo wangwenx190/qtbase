@@ -55,6 +55,20 @@ qt_internal_extend_target(tst_qwindow CONDITION WIN32
         dwmapi
 )
 
+if(MACOS)
+    enable_language(OBJCXX)
+    find_library(FWScreenCaptureKit ScreenCaptureKit REQUIRED)
+endif()
+
+qt_internal_extend_target(tst_qwindow CONDITION MACOS
+    SOURCES
+        startupbackground_mac.mm
+    LIBRARIES
+        ${FWAppKit}
+        ${FWQuartzCore}
+        ${FWScreenCaptureKit}
+)
+
 qt_internal_extend_target(tst_qwindow CONDITION OHOS
     LIBRARIES
         ace_napi.z

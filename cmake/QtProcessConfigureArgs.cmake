@@ -1422,15 +1422,15 @@ elseif(INPUT_debug_and_release)
     set(build_configs Release Debug)
 endif()
 if(INPUT_force_debug_info)
-    # -release is the default, except for developer and coverage builds, which default to Debug.
-    if(NOT build_configs AND NOT multi_config AND NOT developer_build
-            AND NOT INPUT_gcov AND "${INPUT_coverage}" STREQUAL "")
+    # -release is the default, except for developer builds, which default to Debug.
+    if(NOT build_configs AND NOT multi_config AND NOT developer_build)
         set(build_configs Release)
     endif()
     list(TRANSFORM build_configs REPLACE "^Release$" "RelWithDebInfo")
 endif()
 
 # Code coverage handling
+#[=[
 drop_input(gcov)
 if(INPUT_gcov)
     if(NOT "${INPUT_coverage}" STREQUAL "")
@@ -1453,6 +1453,7 @@ if(NOT "${INPUT_coverage}" STREQUAL "")
     endif()
 endif()
 
+]=]
 list(LENGTH build_configs nr_of_build_configs)
 if(nr_of_build_configs EQUAL 1 AND NOT multi_config)
     push("-DCMAKE_BUILD_TYPE=${build_configs}")
@@ -1465,12 +1466,13 @@ elseif(nr_of_build_configs GREATER 1 OR multi_config)
 endif()
 
 drop_input(ltcg)
-if("${INPUT_ltcg}" STREQUAL "yes")
-    foreach(config ${build_configs})
-        string(TOUPPER "${config}" ucconfig)
-        if(NOT ucconfig STREQUAL "DEBUG")
-            push("-DCMAKE_INTERPROCEDURAL_OPTIMIZATION_${ucconfig}=ON")
-        endif()
+if("${INPUT_ltcg}" MATCHES "^(yes|no)$")
+    set(ltcg_enabled OFF)
+    if(INPUT_ltcg)
+        set(ltcg_enabled ON)
+    endif()
+    foreach(ucconfig RELEASE RELWITHDEBINFO MINSIZEREL)
+        push("-DCMAKE_INTERPROCEDURAL_OPTIMIZATION_${ucconfig}=${ltcg_enabled}")
     endforeach()
 endif()
 

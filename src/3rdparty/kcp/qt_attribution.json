@@ -1,0 +1,15 @@
+{
+    "Id": "kcp",
+    "Name": "KCP",
+    "QDocModule": "qtnetwork",
+    "Description": "A low-latency automatic repeat request protocol library.",
+    "Files": [ "ikcp.c", "ikcp.h" ],
+    "QtUsage": "Used to implement QKcpSocket in Qt Network.",
+    "Homepage": "https://github.com/skywind3000/kcp",
+    "Version": "b1a7a2101dcbb96017681a500d6b82bbe5a88766",
+    "PURL": "pkg:github/skywind3000/kcp@$<VERSION>",
+    "License": "MIT License",
+    "LicenseId": "MIT",
+    "LicenseFile": "LICENSE",
+    "Copyright": "Copyright (c) 2017 Lin Wei (skywind3000)"
+}

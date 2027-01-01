@@ -115,6 +115,9 @@
     therefore the removal of ANGLE is alleviated by having support for graphics
     APIs other than OpenGL as well.
 
+    This fork restores opt-in ANGLE in Windows dynamic OpenGL builds and
+    supports \l{ANGLE on macOS} and \l{ANGLE on Linux}.
+
     \section2 Native clipboard integration
 
     Qt 5 provided interfaces for integrating platform specific or custom

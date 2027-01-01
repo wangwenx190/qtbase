@@ -47,9 +47,6 @@ qt_find_package(WrapSystemFreetype 2.2.0 MODULE
     VCPKG_PORT freetype
     VCPKG_ADD_TO_FEATURE freetype
 )
-if(QT_FEATURE_system_zlib)
-    qt_add_qmake_lib_dependency(freetype zlib)
-endif()
 qt_find_package(WrapFontconfig PROVIDED_TARGETS WrapFontconfig::WrapFontconfig MODULE_NAME gui
     QMAKE_LIB fontconfig
     VCPKG_PORT fontconfig
@@ -90,9 +87,6 @@ qt_find_package(WrapSystemPNG MODULE
     VCPKG_PORT libpng
     VCPKG_ADD_TO_FEATURE png
 )
-if(QT_FEATURE_system_zlib)
-    qt_add_qmake_lib_dependency(libpng zlib)
-endif()
 qt_find_package(Mtdev MODULE PROVIDED_TARGETS PkgConfig::Mtdev MODULE_NAME gui QMAKE_LIB mtdev)
 qt_find_package(WrapOpenGL MODULE PROVIDED_TARGETS WrapOpenGL::WrapOpenGL MODULE_NAME gui QMAKE_LIB opengl)
 qt_find_package(GLESv2 MODULE
@@ -1205,7 +1199,7 @@ qt_feature("png" PRIVATE
 )
 qt_feature("system-png" PRIVATE SYSTEM_LIBRARY
     LABEL "  Using system libpng"
-    AUTODETECT QT_FEATURE_system_zlib
+    AUTODETECT OFF
     CONDITION QT_FEATURE_png AND WrapSystemPNG_FOUND
     ENABLE INPUT_libpng STREQUAL 'system'
     DISABLE INPUT_libpng STREQUAL 'qt'

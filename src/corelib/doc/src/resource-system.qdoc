@@ -243,6 +243,46 @@
 
     \snippet resource-system/CMakeLists.txt qt_add_binary_resources
 
+    \section2 Streaming large external resources
+
+    To package resources larger than 4 GiB, opt in to binary format version 4:
+
+    \code
+    rcc --binary --format-version 4 --compress 1 -o assets.rcc assets.qrc
+    rcc --extract :/assets/large.dat -o large.dat assets.rcc
+    \endcode
+
+    Format version 4 uses 64-bit file sizes and offsets. Packaging and
+    extraction process file contents in chunks, so they do not have to fit in
+    memory. The default compressor is Zstandard at level 3. Use
+    \c {--compress-algo lzma2} for LZMA2 in an XZ stream,
+    \c {--compress-algo lzma} for compact LZMA1, or \c {--no-compress}
+    to store the data as-is. The compression threshold still applies.
+    While evaluating it, \c rcc uses temporary disk space for one
+    compressed resource at a time.
+
+    Packaging requires a named output file. Extraction takes one resource
+    path (including any prefix and alias) from a version 4 bundle. It writes
+    to standard output if \c {-o} is omitted. For localized resources, use
+    \c {--locale <locale>} to select a locale. An existing named output is
+    replaced only after packaging or extraction succeeds.
+
+    Version 4 is for external \c .rcc files only. It requires a Qt build with
+    version 4 support and a platform that can memory-map the bundle. Bundles
+    over 4 GiB require a 64-bit process. Register the bundle by file name
+    with QResource::registerResource(). To read a large compressed resource
+    incrementally, use QResource::writeUncompressed(); QFile and
+    QResource::uncompressedData() still decompress compressed resources into
+    memory. Large uncompressed resources can also be read in chunks using
+    QFile.
+
+    With CMake, pass \c {OPTIONS --format-version 4} to
+    \l{qt_add_binary_resources}.
+
+    The default binary format remains version 3. C++, Python, and two-pass
+    output do not support version 4. Version 4 does not support zlib
+    compression.
+
     \section2 Resources in a Qt for Python application
 
     The resource collection file is converted to a Python module by using the
@@ -260,13 +300,10 @@
 
     \section2 Compression
 
-    \c rcc attempts to compress the content to optimize disk space usage in the
-    final binaries. By default, it will perform a heuristic check to determine
-    whether compressing is worth it and will store the content uncompressed if
-    it fails to sufficiently compress. To control the threshold, you can use
-    the \c {-threshold} option, which tells \c rcc the percentage of the
-    original file size that must be gained for it to store the file in
-    compressed form.
+    By default, \c rcc tries to compress content with Zstandard at level 3.
+    It stores the original data if compression does not save enough space.
+    Use \c {-threshold} to specify the minimum percentage of space that
+    compression must save.
 
     \code
         rcc -threshold 25 myresources.qrc
@@ -308,32 +345,54 @@
     levels:
 
     \list
-      \li \c best: use the best algorithm among the ones below, at its highest
-      compression level, to achieve the most compression at the expense of
-      using a lot of CPU time during compilation. This value is useful in the
-      XML file to indicate a file should be most compressed, regardless of
-      which algorithms \c rcc supports.
+      \li \c best: use LZMA2 at level 9 for format versions 3 and 4, or
+      LZMA at level 9 for versions 1 and 2. This preset favors compression
+      ratio over build time and memory use; it does not try every algorithm.
 
-      \li \c zstd: use the \l{Zstandard Site}{Zstandard} library to compress
-      contents. Valid compression levels range from 1 to 19, 1 is least
-      compression (least CPU time) and 19 is the most compression (most CPU
-      time). The default level is 14. A special value of 0 tells the \c zstd
-      library to choose an implementation-defined default.
+      \li \c lzma: use LZMA1. Format versions 3 and 4 write a raw LZMA1
+      stream preceded by the two-byte property encoding recommended by the
+      LZMA SDK: one byte for the dictionary size and one for the model
+      properties. The decoded size is stored separately in the RCC metadata.
+      Versions 1 and 2 still write LZMA-Alone (\c{.lzma}), and Qt still reads
+      existing LZMA-Alone resources. Use a matching Qt runtime to read the
+      new compact layout. This change does not affect the standalone
+      \c{.lzma} streams produced by qCompressStream().
+
+      \li \c lzma2: use LZMA2 in a standard XZ stream with a CRC64 integrity
+      check. Requires RCC format version 3 or 4. In both formats, the resource
+      metadata stores the decoded size separately from the XZ stream.
+
+      \li \c zstd: use the \l{Zstandard Site}{Zstandard} library. This is the
+      default for all supported RCC format versions. Levels range from 1
+      to 22; the default is 3. Level 0 asks Zstandard to use its default.
 
       \li \c zlib: use the \l{https://zlib.net}{zlib} library to compress
       contents. Valid compression levels range from 1 to 9, with 1 applying
       the least compression (least CPU time) and 9 the most compression (most
-      CPU time). The special value 0 means "no compression" and should not be
-      used. The default is implementation-defined, but usually is level 6.
+      CPU time). The default level is 6. The special value 0 means
+      "no compression" and should not be used. All invalid level numbers will
+      always be treated as using the default level.
 
       \li \c none: no compression. This is the same as the \c -no-compress
       option.
     \endlist
 
-    Support for both Zstandard and zlib are optional. If a given library was
-    not detected at compile time, attempting to pass \c {-compress-algo} for
-    that library will result in an error. The default compression algorithm is
-    \c zstd if it is enabled, \c zlib if not.
+    Please be aware that higher compression levels will consume a lot more
+    compression time than lower ones and also require more memory for both
+    compression and decompression, use them with extra care if you are going
+    to compress some large data.
+
+    For \c lzma and \c lzma2, levels range from 0 (fastest) to 9 (highest
+    compression); the default is 5. Level 0 still compresses the data.
+
+    Use Zstandard for a balance between compression ratio and build time.
+    Consider LZMA2 when saving space matters more than compression speed.
+    LZMA and LZMA2 resources require this fork's Qt runtime. For an upstream
+    runtime, use format version 3 or earlier and an algorithm it supports,
+    such as zlib.
+
+    For files larger than 4 GiB, use
+    \l{Streaming large external resources}{streaming binary resources}.
 
     \section2 Explicit Loading and Unloading of Embedded Resources
 

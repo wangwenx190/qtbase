@@ -30,6 +30,19 @@ qt_find_package(GLIB2 MODULE PROVIDED_TARGETS GLIB2::GLIB2 MODULE_NAME core QMAK
 qt_find_package_extend_sbom(TARGETS GLIB2::GLIB2
     LICENSE_EXPRESSION "LGPL-2.1-or-later"
 )
+# FindICU searches for icuin/icuuc before sicuin/sicuuc and can inadvertently
+# combine the Windows SDK import libraries with our static ICU data archive.
+if(WIN32 AND QT_STATIC_ICU)
+    set(icu_components I18N UC DATA)
+    set(icu_stubs in uc dt)
+    foreach(component stub IN ZIP_LISTS icu_components icu_stubs)
+        set(archive "${ICU_ROOT}/lib/sicu${stub}.lib")
+        if(NOT EXISTS "${archive}")
+            message(FATAL_ERROR "Missing static ICU library: ${archive}")
+        endif()
+        set(ICU_${component}_LIBRARY_RELEASE "${archive}" CACHE FILEPATH "SDK ICU library" FORCE)
+    endforeach()
+endif()
 qt_find_package(ICU 50.1 COMPONENTS i18n uc data PROVIDED_TARGETS ICU::i18n ICU::uc ICU::data
     MODULE_NAME core QMAKE_LIB icu
     VCPKG_PORT icu
@@ -1300,6 +1313,8 @@ qt_feature("commandlineparser" PUBLIC
     LABEL "QCommandlineParser"
     PURPOSE "Provides support for command line parsing."
 )
+# Tracepoint instrumentation is not built in this fork.
+#[=[
 qt_feature("lttng" PRIVATE
     LABEL "LTTNG"
     AUTODETECT OFF
@@ -1333,6 +1348,7 @@ qt_feature("tracecallback" PRIVATE
     ENABLE INPUT_trace STREQUAL 'callback'
     EXCLUSIVE_GROUP tracing
 )
+]=]
 qt_feature("forkfd_pidfd" PRIVATE
     LABEL "CLONE_PIDFD support in forkfd"
     CONDITION LINUX
@@ -1393,11 +1409,13 @@ qt_configure_add_summary_entry(ARGS "system-libb2")
 qt_configure_add_summary_entry(ARGS "mimetype-database")
 qt_configure_add_summary_entry(ARGS "permissions")
 qt_configure_add_summary_entry(ARGS "ipc_posix" CONDITION UNIX)
+#[=[
 qt_configure_add_summary_entry(
     TYPE "firstAvailableFeature"
     ARGS "etw lttng hitrace ctf tracecallback"
     MESSAGE "Tracing backend"
 )
+]=]
 qt_configure_add_summary_entry(ARGS "openssl-hash")
 qt_configure_add_summary_section(NAME "Logging backends")
 qt_configure_add_summary_entry(ARGS "journald")

@@ -115,6 +115,15 @@ qt_internal_extend_target(QCocoaIntegrationPlugin CONDITION QT_FEATURE_opengl
         qcocoaglcontext.h qcocoaglcontext.mm
 )
 
+qt_internal_extend_target(QCocoaIntegrationPlugin CONDITION QT_FEATURE_opengl AND QT_FEATURE_egl
+    SOURCES
+        qcocoaeglcontext.h qcocoaeglcontext.mm
+    DEFINES
+        QT_EGL_NO_X11
+    LIBRARIES
+        EGL::EGL
+)
+
 qt_internal_extend_target(QCocoaIntegrationPlugin CONDITION QT_FEATURE_vulkan
     SOURCES
         qcocoavulkaninstance.h qcocoavulkaninstance.mm

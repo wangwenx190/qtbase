@@ -3,7 +3,9 @@
  * For conditions of distribution and use, see copyright notice in zlib.h
  */
 
-#include <qconfig.h>
+#ifndef QT_BUILD_STANDALONE_ZLIB
+#  include <qconfig.h>
+#endif
 
 #ifdef QT_VISIBILITY_AVAILABLE
 #define HAVE_HIDDEN

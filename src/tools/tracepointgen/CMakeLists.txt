@@ -5,6 +5,7 @@
 ## tracepointgen Tool:
 #####################################################################
 
+#[=[
 qt_get_tool_target_name(target_name tracepointgen)
 qt_internal_add_tool(${target_name}
     CORE_LIBRARY Bootstrap
@@ -15,3 +16,4 @@ qt_internal_add_tool(${target_name}
         parser.cpp parser.h
 )
 qt_internal_return_unless_building_tools()
+]=]

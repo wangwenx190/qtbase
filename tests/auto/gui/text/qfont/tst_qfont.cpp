@@ -1073,7 +1073,8 @@ void tst_QFont::variableAxes()
     QCOMPARE(variableAxes.size(), 1);
 
     const QFontVariableAxis &variableAxis = variableAxes.first();
-    QCOMPARE(variableAxis.name(), QStringLiteral("Weight"));
+    // The font provides a name, but the platform can return it localized.
+    QVERIFY(!variableAxis.name().isEmpty());
     QCOMPARE(variableAxis.tag(), QFont::Tag::fromString("wght"));
     QCOMPARE(variableAxis.defaultValue(), 400.0);
     QCOMPARE(variableAxis.minimumValue(), 400.0);

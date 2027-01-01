@@ -30,6 +30,7 @@
 #include <QtGui/private/qgenericunixtheme_p.h>
 
 #include <QtGui/private/qguiapplication_p.h>
+#include <QtGui/private/qeglselection_p.h>
 
 #include <qpa/qwindowsysteminterface.h>
 #include <qpa/qplatformcursor.h>
@@ -357,8 +358,14 @@ void QWaylandIntegration::initializeClientBufferIntegration()
     if (mClientBufferIntegrationInitialized)
         return;
 
+    const auto eglMode = q_linuxEglMode();
+    if (eglMode == QLinuxEglMode::Conflicting) {
+        mClientBufferIntegrationInitialized = true;
+        return;
+    }
+
     QString targetKey = QString::fromLocal8Bit(qgetenv("QT_WAYLAND_CLIENT_BUFFER_INTEGRATION"));
-    if (mPlatformName == "wayland-egl"_L1)
+    if (eglMode == QLinuxEglMode::Angle || mPlatformName == "wayland-egl"_L1)
         targetKey = "wayland-egl"_L1;
     else if (mPlatformName == "wayland-brcm"_L1)
         targetKey = "brcm"_L1;

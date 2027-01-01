@@ -33,6 +33,7 @@ class QScreen;
 class QWindow;
 class QIcon;
 class QRegion;
+class QColor;
 
 class Q_GUI_EXPORT QPlatformWindow : public QPlatformSurface
 {
@@ -138,6 +139,7 @@ protected:
     static QSize constrainWindowSize(const QSize &size);
 
     static bool isSubWindow(const QWindow *window);
+    QColor opaqueStartupColor() const;
 
     QScopedPointer<QPlatformWindowPrivate> d_ptr;
 };

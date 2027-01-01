@@ -17,6 +17,7 @@
 //
 
 #include "qrhi_p.h"
+#include <optional>
 #include <rhi/qshaderdescription.h>
 #include <QWindow>
 
@@ -620,6 +621,9 @@ struct QD3D11CommandBuffer : public QRhiCommandBuffer
     PassType recordingPass;
     double lastGpuTime = 0;
     QRhiRenderTarget *currentTarget;
+    QSize passPixelSize;
+    std::optional<QRhiViewport> currentViewport;
+    std::optional<QRhiScissor> currentScissor;
     QRhiGraphicsPipeline *currentGraphicsPipeline;
     QRhiComputePipeline *currentComputePipeline;
     uint currentPipelineGeneration;
@@ -683,6 +687,8 @@ struct QD3D11CommandBuffer : public QRhiCommandBuffer
         resetCachedState();
     }
     void resetCachedState() {
+        currentViewport.reset();
+        currentScissor.reset();
         currentGraphicsPipeline = nullptr;
         currentComputePipeline = nullptr;
         currentPipelineGeneration = 0;

@@ -34,11 +34,12 @@ struct QtFontFallbacksCacheKey
     QFont::Style style;
     QFont::StyleHint styleHint;
     int script;
+    bool lastResort;
 };
 
 inline bool operator==(const QtFontFallbacksCacheKey &lhs, const QtFontFallbacksCacheKey &rhs) noexcept
 {
-    return lhs.script == rhs.script &&
+    return lhs.script == rhs.script && lhs.lastResort == rhs.lastResort &&
             lhs.styleHint == rhs.styleHint &&
             lhs.style == rhs.style &&
             lhs.family == rhs.family;
@@ -56,6 +57,7 @@ inline size_t qHash(const QtFontFallbacksCacheKey &key, size_t seed = 0) noexcep
     seed = hash(seed, int(key.style));
     seed = hash(seed, int(key.styleHint));
     seed = hash(seed, int(key.script));
+    seed = hash(seed, key.lastResort);
     return seed;
 }
 
@@ -266,11 +268,12 @@ public:
 
     static void parseFontName(const QString &name, QString &foundry, QString &family);
     static QString resolveFontFamilyAlias(const QString &family);
+    enum FontMatchMode { PreferFamily, PreferScript, FallbackCandidate, ExplicitFallbackCandidate };
     static QFontEngine *findFont(const QFontDef &request,
                                  int script /* QFontDatabasePrivate::ExtendedScript */,
-                                 bool preferScriptOverFamily = false);
+                                 FontMatchMode mode = PreferFamily);
     static void load(const QFontPrivate *d, int script /* QFontDatabasePrivate::ExtendedScript */);
-    static QFontDatabasePrivate *ensureFontDatabase();
+    static QFontDatabasePrivate *ensureFontDatabase(bool completeFamilyList = false);
 
     void invalidate();
 
@@ -280,7 +283,7 @@ private:
                      const QString &family_name,
                      const QString &foundry_name,
                      QtFontDesc *desc,
-                     const QList<int> &blacklistedFamilies,
+                     const QList<QtFontFamily *> &blacklistedFamilies,
                      unsigned int *resultingScore = nullptr);
 
     static unsigned int bestFoundry(int script, unsigned int score, int styleStrategy,

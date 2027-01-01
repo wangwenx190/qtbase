@@ -1,14 +1,26 @@
 # Copyright (C) 2022 The Qt Company Ltd.
 # SPDX-License-Identifier: BSD-3-Clause
 
-include(QtFindWrapHelper NO_POLICY_SCOPE)
+if(NOT TARGET Qt6::BundledZLIB)
+    find_package(Qt6BundledZLIB CONFIG QUIET
+        PATHS
+            ${QT_BUILD_CMAKE_PREFIX_PATH}
+            "${CMAKE_CURRENT_LIST_DIR}/.."
+            ${_qt_cmake_dir}
+            ${_qt_additional_packages_prefix_paths}
+        NO_DEFAULT_PATH
+    )
+endif()
 
-qt_find_package_system_or_bundled(wrap_zlib
-    FRIENDLY_PACKAGE_NAME "ZLIB"
-    WRAP_PACKAGE_TARGET "WrapZLIB::WrapZLIB"
-    WRAP_PACKAGE_FOUND_VAR_NAME "WrapZLIB_FOUND"
-    BUNDLED_PACKAGE_NAME "BundledZLIB"
-    BUNDLED_PACKAGE_TARGET "BundledZLIB"
-    SYSTEM_PACKAGE_NAME "WrapSystemZLIB"
-    SYSTEM_PACKAGE_TARGET "WrapSystemZLIB::WrapSystemZLIB"
-)
+set(WrapZLIB_FOUND OFF)
+if(TARGET Qt6::BundledZLIB)
+    if(NOT TARGET WrapZLIB::WrapZLIB)
+        add_library(WrapZLIB::WrapZLIB INTERFACE IMPORTED)
+        target_link_libraries(WrapZLIB::WrapZLIB INTERFACE Qt6::BundledZLIB)
+        set_property(TARGET WrapZLIB::WrapZLIB PROPERTY INTERFACE_QT_3RD_PARTY_PACKAGE_TYPE bundled)
+    endif()
+    set(WrapZLIB_FOUND ON)
+endif()
+
+include(FindPackageHandleStandardArgs)
+find_package_handle_standard_args(WrapZLIB REQUIRED_VARS WrapZLIB_FOUND)

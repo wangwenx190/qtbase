@@ -44,17 +44,9 @@ qt_internal_add_3rdparty_header_module(PngPrivate
 qt_disable_warnings(BundledLibpng)
 qt_set_symbol_visibility_hidden(BundledLibpng)
 
-qt_internal_extend_target(BundledLibpng CONDITION QT_FEATURE_system_zlib
-    LIBRARIES
-        WrapZLIB::WrapZLIB
-)
-
-qt_internal_extend_target(BundledLibpng CONDITION NOT QT_FEATURE_system_zlib
+qt_internal_extend_target(BundledLibpng
     INCLUDE_DIRECTORIES
         ../zlib/src
-)
-
-qt_internal_extend_target(BundledLibpng CONDITION NOT QT_FEATURE_system_zlib
     LIBRARIES
         Qt::Core
 )

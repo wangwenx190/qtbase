@@ -118,17 +118,18 @@ QT_BEGIN_NAMESPACE
 #endif
 
 QEGLPlatformContext::QEGLPlatformContext(const QSurfaceFormat &format, QPlatformOpenGLContext *share, EGLDisplay display,
-                                         EGLConfig *config, Flags flags)
-    : m_eglDisplay(display)
+                                         EGLConfig *config, Flags flags, const QEglApi &api)
+    : m_egl(&api)
+    , m_eglDisplay(display)
     , m_flags(flags)
     , m_ownsContext(true)
 {
-    m_eglConfig = config ? *config : q_configFromGLFormat(display, format);
+    m_eglConfig = config ? *config : q_configFromGLFormat(display, format, false, EGL_WINDOW_BIT, egl());
 
-    m_format = q_glFormatFromConfig(m_eglDisplay, m_eglConfig, format);
+    m_format = q_glFormatFromConfig(m_eglDisplay, m_eglConfig, format, egl());
     // m_format now has the renderableType() resolved (it cannot be Default anymore)
     // but does not yet contain version, profile, options.
-    m_shareContext = share ? static_cast<QEGLPlatformContext *>(share)->m_eglContext : nullptr;
+    m_shareContext = nativeShareContext(share);
 
     switch (m_format.renderableType()) {
     case QSurfaceFormat::OpenVG:
@@ -146,41 +147,41 @@ QEGLPlatformContext::QEGLPlatformContext(const QSurfaceFormat &format, QPlatform
 
     m_contextAttrs = buildContextAttributes(format);
 
-    eglBindAPI(m_api);
-    m_eglContext = eglCreateContext(m_eglDisplay, m_eglConfig, m_shareContext, m_contextAttrs.constData());
+    egl().eglBindAPI(m_api);
+    m_eglContext = egl().eglCreateContext(m_eglDisplay, m_eglConfig, m_shareContext, m_contextAttrs.constData());
 
     if (m_eglContext == EGL_NO_CONTEXT && format.testOption(QSurfaceFormat::ResetNotification)) {
         QSurfaceFormat formatWithoutResetNotification = format;
         formatWithoutResetNotification.setOption(QSurfaceFormat::ResetNotification, false);
         m_contextAttrs = buildContextAttributes(formatWithoutResetNotification);
-        m_eglContext = eglCreateContext(m_eglDisplay, m_eglConfig, m_shareContext, m_contextAttrs.constData());
+        m_eglContext = egl().eglCreateContext(m_eglDisplay, m_eglConfig, m_shareContext, m_contextAttrs.constData());
     }
     if (m_eglContext == EGL_NO_CONTEXT && m_shareContext != EGL_NO_CONTEXT) {
         m_shareContext = nullptr;
-        m_eglContext = eglCreateContext(m_eglDisplay, m_eglConfig, nullptr, m_contextAttrs.constData());
+        m_eglContext = egl().eglCreateContext(m_eglDisplay, m_eglConfig, nullptr, m_contextAttrs.constData());
     }
 
     if (m_eglContext == EGL_NO_CONTEXT) {
-        qWarning("QEGLPlatformContext: Failed to create context: %x", eglGetError());
+        qWarning("QEGLPlatformContext: Failed to create context: %x", egl().eglGetError());
         return;
     }
 
     static const bool printConfig = qEnvironmentVariableIntValue("QT_QPA_EGLFS_DEBUG");
     if (printConfig) {
         qDebug() << "Created context for format" << format << "with config:";
-        q_printEglConfig(m_eglDisplay, m_eglConfig);
+        q_printEglConfig(m_eglDisplay, m_eglConfig, egl());
 
         static const bool printAllConfigs = qEnvironmentVariableIntValue("QT_QPA_EGLFS_DEBUG") > 1;
         if (printAllConfigs) {
             EGLint numConfigs = 0;
-            eglGetConfigs(m_eglDisplay, nullptr, 0, &numConfigs);
+            egl().eglGetConfigs(m_eglDisplay, nullptr, 0, &numConfigs);
             QVector<EGLConfig> configs;
             configs.resize(numConfigs);
-            eglGetConfigs(m_eglDisplay, configs.data(), numConfigs, &numConfigs);
+            egl().eglGetConfigs(m_eglDisplay, configs.data(), numConfigs, &numConfigs);
             qDebug("\nAll EGLConfigs: count=%d", numConfigs);
             for (EGLint i = 0; i < numConfigs; ++i) {
                 qDebug("EGLConfig #%d", i);
-                q_printEglConfig(m_eglDisplay, configs[i]);
+                q_printEglConfig(m_eglDisplay, configs[i], egl());
             }
             qDebug("\n");
         }
@@ -194,7 +195,7 @@ QList<EGLint> QEGLPlatformContext::buildContextAttributes(const QSurfaceFormat &
     QList<EGLint> contextAttrs;
     contextAttrs.append(EGL_CONTEXT_CLIENT_VERSION);
     contextAttrs.append(format.majorVersion());
-    const bool hasKHRCreateContext = q_hasEglExtension(m_eglDisplay, "EGL_KHR_create_context");
+    const bool hasKHRCreateContext = q_hasEglExtension(m_eglDisplay, "EGL_KHR_create_context", egl());
     if (hasKHRCreateContext) {
         contextAttrs.append(EGL_CONTEXT_MINOR_VERSION_KHR);
         contextAttrs.append(format.minorVersion());
@@ -217,7 +218,8 @@ QList<EGLint> QEGLPlatformContext::buildContextAttributes(const QSurfaceFormat &
         }
 
         if (format.testOption(QSurfaceFormat::ResetNotification)) {
-            const bool haveResetOnVideoMemoryPurge = q_hasEglExtension(m_eglDisplay, "EGL_NV_robustness_video_memory_purge");
+            const bool haveResetOnVideoMemoryPurge =
+                    q_hasEglExtension(m_eglDisplay, "EGL_NV_robustness_video_memory_purge", egl());
 
             if (m_format.renderableType() == QSurfaceFormat::OpenGL) {
                 flags |= EGL_CONTEXT_OPENGL_ROBUST_ACCESS_BIT_KHR;
@@ -228,7 +230,7 @@ QList<EGLint> QEGLPlatformContext::buildContextAttributes(const QSurfaceFormat &
                     contextAttrs.append(EGL_TRUE);
                 }
             } else if (m_format.renderableType() == QSurfaceFormat::OpenGLES) {
-                if (q_hasEglExtension(m_eglDisplay, "EGL_EXT_create_context_robustness")) {
+                if (q_hasEglExtension(m_eglDisplay, "EGL_EXT_create_context_robustness", egl())) {
                     contextAttrs.append(EGL_CONTEXT_OPENGL_ROBUST_ACCESS_EXT);
                     contextAttrs.append(EGL_TRUE);
                     contextAttrs.append(EGL_CONTEXT_OPENGL_RESET_NOTIFICATION_STRATEGY_EXT);
@@ -249,7 +251,7 @@ QList<EGLint> QEGLPlatformContext::buildContextAttributes(const QSurfaceFormat &
 
 #ifdef EGL_EXT_protected_content
     if (format.testOption(QSurfaceFormat::ProtectedContent)) {
-        if (q_hasEglExtension(m_eglDisplay, "EGL_EXT_protected_content")) {
+        if (q_hasEglExtension(m_eglDisplay, "EGL_EXT_protected_content", egl())) {
             contextAttrs.append(EGL_PROTECTED_CONTENT_EXT);
             contextAttrs.append(EGL_TRUE);
         } else {
@@ -268,7 +270,13 @@ QList<EGLint> QEGLPlatformContext::buildContextAttributes(const QSurfaceFormat &
     return contextAttrs;
 }
 
-
+EGLContext QEGLPlatformContext::nativeShareContext(QPlatformOpenGLContext *share) const
+{
+    const auto *context = dynamic_cast<const QEGLPlatformContext *>(share);
+    if (context && context->m_egl == m_egl && context->m_eglDisplay == m_eglDisplay)
+        return context->m_eglContext;
+    return EGL_NO_CONTEXT;
+}
 
 void QEGLPlatformContext::adopt(EGLContext context, EGLDisplay display, QPlatformOpenGLContext *share)
 {
@@ -278,20 +286,20 @@ void QEGLPlatformContext::adopt(EGLContext context, EGLDisplay display, QPlatfor
 
     // Figure out the EGLConfig.
     EGLint value = 0;
-    eglQueryContext(m_eglDisplay, context, EGL_CONFIG_ID, &value);
+    egl().eglQueryContext(m_eglDisplay, context, EGL_CONFIG_ID, &value);
     EGLint n = 0;
     EGLConfig cfg;
     const EGLint attribs[] = { EGL_CONFIG_ID, value, EGL_NONE };
-    if (eglChooseConfig(m_eglDisplay, attribs, &cfg, 1, &n) && n == 1) {
+    if (egl().eglChooseConfig(m_eglDisplay, attribs, &cfg, 1, &n) && n == 1) {
         m_eglConfig = cfg;
-        m_format = q_glFormatFromConfig(m_eglDisplay, m_eglConfig);
+        m_format = q_glFormatFromConfig(m_eglDisplay, m_eglConfig, {}, egl());
     } else {
         qWarning("QEGLPlatformContext: Failed to get framebuffer configuration for context");
     }
 
     // Fetch client API type.
     value = 0;
-    eglQueryContext(m_eglDisplay, context, EGL_CONTEXT_CLIENT_TYPE, &value);
+    egl().eglQueryContext(m_eglDisplay, context, EGL_CONTEXT_CLIENT_TYPE, &value);
     if (value == EGL_OPENGL_API || value == EGL_OPENGL_ES_API) {
         // if EGL config supports both OpenGL and OpenGL ES render type,
         // q_glFormatFromConfig() with the default "referenceFormat" parameter
@@ -300,14 +308,14 @@ void QEGLPlatformContext::adopt(EGLContext context, EGLDisplay display, QPlatfor
         if (value == EGL_OPENGL_ES_API)
             m_format.setRenderableType(QSurfaceFormat::OpenGLES);
         m_api = value;
-        eglBindAPI(m_api);
+        egl().eglBindAPI(m_api);
     } else {
         qWarning("QEGLPlatformContext: Failed to get client API type");
         m_api = EGL_OPENGL_ES_API;
     }
 
     m_eglContext = context;
-    m_shareContext = share ? static_cast<QEGLPlatformContext *>(share)->m_eglContext : nullptr;
+    m_shareContext = nativeShareContext(share);
     updateFormatFromGL();
 }
 
@@ -332,14 +340,14 @@ EGLSurface QEGLPlatformContext::createTemporaryOffscreenSurface()
     // Cannot just pass m_eglConfig because it may not be suitable for pbuffers. Instead,
     // do what QEGLPbuffer would do: request a config with the same attributes but with
     // PBUFFER_BIT set.
-    EGLConfig config = q_configFromGLFormat(m_eglDisplay, m_format, false, EGL_PBUFFER_BIT);
+    EGLConfig config = q_configFromGLFormat(m_eglDisplay, m_format, false, EGL_PBUFFER_BIT, egl());
 
-    return eglCreatePbufferSurface(m_eglDisplay, config, pbufferAttributes);
+    return egl().eglCreatePbufferSurface(m_eglDisplay, config, pbufferAttributes);
 }
 
 void QEGLPlatformContext::destroyTemporaryOffscreenSurface(EGLSurface surface)
 {
-    eglDestroySurface(m_eglDisplay, surface);
+    egl().eglDestroySurface(m_eglDisplay, surface);
 }
 
 void QEGLPlatformContext::runGLChecks()
@@ -349,6 +357,9 @@ void QEGLPlatformContext::runGLChecks()
 }
 
 #ifndef QT_NO_OPENGL
+using GetGLString = const GLubyte *(QOPENGLF_APIENTRYP)(GLenum);
+using GetGLIntegerv = void (QOPENGLF_APIENTRYP)(GLenum, GLint *);
+
 bool QEGLPlatformContext::hasExtension(const char *name)
 {
     // glGetString(GL_EXTENSIONS) is deprecated in OpenGL 3.
@@ -356,7 +367,8 @@ bool QEGLPlatformContext::hasExtension(const char *name)
 #ifdef QT_OPENGL_3
         typedef const GLubyte *(QOPENGLF_APIENTRYP qt_glGetStringi)(GLenum, GLuint);
         const auto glGetStringi = reinterpret_cast<qt_glGetStringi>(getProcAddress("glGetStringi"));
-        if (!glGetStringi) {
+        const auto glGetIntegerv = reinterpret_cast<GetGLIntegerv>(getProcAddress("glGetIntegerv"));
+        if (!glGetStringi || !glGetIntegerv) {
             return false;
         }
 
@@ -375,6 +387,9 @@ bool QEGLPlatformContext::hasExtension(const char *name)
     }
 
     const size_t extensionSize = strlen(name);
+    const auto glGetString = reinterpret_cast<GetGLString>(getProcAddress("glGetString"));
+    if (!glGetString)
+        return false;
     const char *availableExtensions = reinterpret_cast<const char *>(glGetString(GL_EXTENSIONS));
     if (!availableExtensions)
         return false;
@@ -403,32 +418,37 @@ void QEGLPlatformContext::updateFormatFromGL()
 #ifndef QT_NO_OPENGL
     // Have to save & restore to prevent QOpenGLContext::currentContext() from becoming
     // inconsistent after QOpenGLContext::create().
-    EGLDisplay prevDisplay = eglGetCurrentDisplay();
+    EGLDisplay prevDisplay = egl().eglGetCurrentDisplay();
     if (prevDisplay == EGL_NO_DISPLAY) // when no context is current
         prevDisplay = m_eglDisplay;
-    EGLContext prevContext = eglGetCurrentContext();
-    EGLSurface prevSurfaceDraw = eglGetCurrentSurface(EGL_DRAW);
-    EGLSurface prevSurfaceRead = eglGetCurrentSurface(EGL_READ);
+    EGLContext prevContext = egl().eglGetCurrentContext();
+    EGLSurface prevSurfaceDraw = egl().eglGetCurrentSurface(EGL_DRAW);
+    EGLSurface prevSurfaceRead = egl().eglGetCurrentSurface(EGL_READ);
 
     // Rely on the surfaceless extension, if available. This is beneficial since we can
     // avoid creating an extra pbuffer surface which is apparently troublesome with some
     // drivers (Mesa) when certain attributes are present (multisampling).
     EGLSurface tempSurface = EGL_NO_SURFACE;
     EGLContext tempContext = EGL_NO_CONTEXT;
-    if (m_flags.testFlag(NoSurfaceless) || !q_hasEglExtension(m_eglDisplay, "EGL_KHR_surfaceless_context"))
+    if (m_flags.testFlag(NoSurfaceless)
+        || !q_hasEglExtension(m_eglDisplay, "EGL_KHR_surfaceless_context", egl()))
         tempSurface = createTemporaryOffscreenSurface();
 
-    EGLBoolean ok = eglMakeCurrent(m_eglDisplay, tempSurface, tempSurface, m_eglContext);
+    EGLBoolean ok = egl().eglMakeCurrent(m_eglDisplay, tempSurface, tempSurface, m_eglContext);
     if (!ok) {
-        EGLConfig config = q_configFromGLFormat(m_eglDisplay, m_format, false, EGL_PBUFFER_BIT);
-        tempContext = eglCreateContext(m_eglDisplay, config, nullptr, m_contextAttrs.constData());
+        EGLConfig config = q_configFromGLFormat(m_eglDisplay, m_format, false, EGL_PBUFFER_BIT, egl());
+        tempContext = egl().eglCreateContext(m_eglDisplay, config, nullptr, m_contextAttrs.constData());
         if (tempContext != EGL_NO_CONTEXT)
-            ok = eglMakeCurrent(m_eglDisplay, tempSurface, tempSurface, tempContext);
+            ok = egl().eglMakeCurrent(m_eglDisplay, tempSurface, tempSurface, tempContext);
     }
     if (ok) {
+        // EGL may be using a different GL implementation than the one QtGui
+        // links to (for example ANGLE alongside the macOS OpenGL framework).
+        const auto glGetString = reinterpret_cast<GetGLString>(getProcAddress("glGetString"));
+        const auto glGetIntegerv = reinterpret_cast<GetGLIntegerv>(getProcAddress("glGetIntegerv"));
         if (m_format.renderableType() == QSurfaceFormat::OpenGL
             || m_format.renderableType() == QSurfaceFormat::OpenGLES) {
-            const GLubyte *s = glGetString(GL_VERSION);
+            const GLubyte *s = glGetString ? glGetString(GL_VERSION) : nullptr;
             if (s) {
                 QByteArray version = QByteArray(reinterpret_cast<const char *>(s));
                 int major, minor;
@@ -443,7 +463,7 @@ void QEGLPlatformContext::updateFormatFromGL()
                 // Check profile and options.
                 if (m_format.majorVersion() < 3) {
                     m_format.setOption(QSurfaceFormat::DeprecatedFunctions);
-                } else {
+                } else if (glGetIntegerv) {
                     GLint value = 0;
                     glGetIntegerv(GL_CONTEXT_FLAGS, &value);
                     if (!(value & GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT))
@@ -460,12 +480,14 @@ void QEGLPlatformContext::updateFormatFromGL()
                     }
                 }
             }
-            if (m_format.renderableType() == QSurfaceFormat::OpenGL && hasExtension("GL_ARB_robustness")) {
+            if (glGetIntegerv && m_format.renderableType() == QSurfaceFormat::OpenGL
+                && hasExtension("GL_ARB_robustness")) {
                 GLint value = 0;
                 glGetIntegerv(GL_RESET_NOTIFICATION_STRATEGY, &value);
                 if (value == GL_LOSE_CONTEXT_ON_RESET)
                     m_format.setOption(QSurfaceFormat::ResetNotification);
-            } else if (m_format.renderableType() == QSurfaceFormat::OpenGLES && hasExtension("GL_EXT_robustness")) {
+            } else if (glGetIntegerv && m_format.renderableType() == QSurfaceFormat::OpenGLES
+                       && hasExtension("GL_EXT_robustness")) {
                 GLint value = 0;
                 glGetIntegerv(GL_RESET_NOTIFICATION_STRATEGY_EXT, &value);
                 if (value == GL_LOSE_CONTEXT_ON_RESET_EXT)
@@ -485,14 +507,14 @@ void QEGLPlatformContext::updateFormatFromGL()
             m_getGraphicsResetStatus = reinterpret_cast<GLenum (QOPENGLF_APIENTRYP)()>(getProcAddress(resetStatusName));
         }
         runGLChecks();
-        eglMakeCurrent(prevDisplay, prevSurfaceDraw, prevSurfaceRead, prevContext);
+        egl().eglMakeCurrent(prevDisplay, prevSurfaceDraw, prevSurfaceRead, prevContext);
     } else {
-        qWarning("QEGLPlatformContext: Failed to make temporary surface current, format not updated (%x)", eglGetError());
+        qWarning("QEGLPlatformContext: Failed to make temporary surface current, format not updated (%x)", egl().eglGetError());
     }
     if (tempSurface != EGL_NO_SURFACE)
         destroyTemporaryOffscreenSurface(tempSurface);
     if (tempContext != EGL_NO_CONTEXT)
-        eglDestroyContext(m_eglDisplay, tempContext);
+        egl().eglDestroyContext(m_eglDisplay, tempContext);
 #endif // QT_NO_OPENGL
 }
 
@@ -500,19 +522,19 @@ bool QEGLPlatformContext::makeCurrent(QPlatformSurface *surface)
 {
     Q_ASSERT(surface->surface()->supportsOpenGL());
 
-    eglBindAPI(m_api);
+    egl().eglBindAPI(m_api);
 
     EGLSurface eglSurface = eglSurfaceForPlatformSurface(surface);
 
     // shortcut: on some GPUs, eglMakeCurrent is not a cheap operation
-    if (eglGetCurrentContext() == m_eglContext &&
-        eglGetCurrentDisplay() == m_eglDisplay &&
-        eglGetCurrentSurface(EGL_READ) == eglSurface &&
-        eglGetCurrentSurface(EGL_DRAW) == eglSurface) {
+    if (egl().eglGetCurrentContext() == m_eglContext &&
+        egl().eglGetCurrentDisplay() == m_eglDisplay &&
+        egl().eglGetCurrentSurface(EGL_READ) == eglSurface &&
+        egl().eglGetCurrentSurface(EGL_DRAW) == eglSurface) {
         return checkGraphicsReset();
     }
 
-    const bool ok = eglMakeCurrent(m_eglDisplay, eglSurface, eglSurface, m_eglContext);
+    const bool ok = egl().eglMakeCurrent(m_eglDisplay, eglSurface, eglSurface, m_eglContext);
     if (ok) {
         if (!checkGraphicsReset())
             return false;
@@ -533,7 +555,7 @@ bool QEGLPlatformContext::makeCurrent(QPlatformSurface *surface)
         if (requestedSwapInterval >= 0 && m_swapInterval != requestedSwapInterval) {
             m_swapInterval = requestedSwapInterval;
             if (eglSurface != EGL_NO_SURFACE) // skip if using surfaceless context
-                eglSwapInterval(eglDisplay(), m_swapInterval);
+                egl().eglSwapInterval(eglDisplay(), m_swapInterval);
         }
 #if defined(Q_OS_VXWORKS) && defined(Q_PROCESSOR_X86_64)
         // Clear set of framebuffers as workaround for display artifacts found
@@ -551,7 +573,7 @@ bool QEGLPlatformContext::makeCurrent(QPlatformSurface *surface)
         }
 #endif
     } else {
-        qWarning("QEGLPlatformContext: eglMakeCurrent failed: %x", eglGetError());
+        qWarning("QEGLPlatformContext: eglMakeCurrent failed: %x", egl().eglGetError());
     }
 
     return ok;
@@ -560,34 +582,36 @@ bool QEGLPlatformContext::makeCurrent(QPlatformSurface *surface)
 QEGLPlatformContext::~QEGLPlatformContext()
 {
     if (m_ownsContext && m_eglContext != EGL_NO_CONTEXT)
-        eglDestroyContext(m_eglDisplay, m_eglContext);
+        egl().eglDestroyContext(m_eglDisplay, m_eglContext);
 
     m_eglContext = EGL_NO_CONTEXT;
 }
 
 void QEGLPlatformContext::doneCurrent()
 {
-    eglBindAPI(m_api);
-    bool ok = eglMakeCurrent(m_eglDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    egl().eglBindAPI(m_api);
+    bool ok = egl().eglMakeCurrent(m_eglDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     if (!ok)
-        qWarning("QEGLPlatformContext: eglMakeCurrent failed: %x", eglGetError());
+        qWarning("QEGLPlatformContext: eglMakeCurrent failed: %x", egl().eglGetError());
 }
 
 void QEGLPlatformContext::swapBuffers(QPlatformSurface *surface)
 {
-    eglBindAPI(m_api);
+    egl().eglBindAPI(m_api);
     EGLSurface eglSurface = eglSurfaceForPlatformSurface(surface);
     if (eglSurface != EGL_NO_SURFACE) { // skip if using surfaceless context
-        bool ok = eglSwapBuffers(m_eglDisplay, eglSurface);
+        bool ok = egl().eglSwapBuffers(m_eglDisplay, eglSurface);
         if (!ok)
-            qWarning("QEGLPlatformContext: eglSwapBuffers failed: %x", eglGetError());
+            qWarning("QEGLPlatformContext: eglSwapBuffers failed: %x", egl().eglGetError());
     }
 }
 
 QFunctionPointer QEGLPlatformContext::getProcAddress(const char *procName)
 {
-    eglBindAPI(m_api);
-    QFunctionPointer proc = (QFunctionPointer) eglGetProcAddress(procName);
+    egl().eglBindAPI(m_api);
+    QFunctionPointer proc = (QFunctionPointer) egl().eglGetProcAddress(procName);
+    if (egl().isAngle)
+        return proc; // Never resolve ANGLE's GL functions against the process's system GL.
 #if QT_CONFIG(dlopen)
     if (!proc)
         proc = (QFunctionPointer) dlsym(RTLD_DEFAULT, procName);

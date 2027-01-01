@@ -20,19 +20,20 @@ QT_BEGIN_NAMESPACE
 */
 
 QEGLPbuffer::QEGLPbuffer(EGLDisplay display, const QSurfaceFormat &format, QOffscreenSurface *offscreenSurface,
-                         QEGLPlatformContext::Flags flags)
+                         QEGLPlatformContext::Flags flags, const QEglApi &egl)
     : QPlatformOffscreenSurface(offscreenSurface)
     , m_format(format)
     , m_display(display)
     , m_pbuffer(EGL_NO_SURFACE)
+    , m_egl(egl)
 {
     m_hasSurfaceless = !flags.testFlag(QEGLPlatformContext::NoSurfaceless)
-        && q_hasEglExtension(display, "EGL_KHR_surfaceless_context");
+        && q_hasEglExtension(display, "EGL_KHR_surfaceless_context", egl);
 
     if (m_hasSurfaceless)
         return;
 
-    EGLConfig config = q_configFromGLFormat(m_display, m_format, false, EGL_PBUFFER_BIT);
+    EGLConfig config = q_configFromGLFormat(m_display, m_format, false, EGL_PBUFFER_BIT, egl);
 
     if (config) {
         const EGLint attributes[] = {
@@ -42,17 +43,17 @@ QEGLPbuffer::QEGLPbuffer(EGLDisplay display, const QSurfaceFormat &format, QOffs
             EGL_NONE
         };
 
-        m_pbuffer = eglCreatePbufferSurface(m_display, config, attributes);
+        m_pbuffer = egl.eglCreatePbufferSurface(m_display, config, attributes);
 
         if (m_pbuffer != EGL_NO_SURFACE)
-            m_format = q_glFormatFromConfig(m_display, config);
+            m_format = q_glFormatFromConfig(m_display, config, format, egl);
     }
 }
 
 QEGLPbuffer::~QEGLPbuffer()
 {
     if (m_pbuffer != EGL_NO_SURFACE)
-        eglDestroySurface(m_display, m_pbuffer);
+        m_egl.eglDestroySurface(m_display, m_pbuffer);
 }
 
 bool QEGLPbuffer::isValid() const

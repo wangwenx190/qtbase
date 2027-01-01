@@ -46,6 +46,7 @@ private slots:
     void baseRelativeAlias();
     void explicitAliasWinsOverBase();
     void registerNestedRccFile();
+    void mountedResourceLookup();
 
 private:
     const QString m_runtimeResourceRcc;
@@ -111,6 +112,8 @@ void tst_QResourceEngine::cleanupTestCase()
 #endif
     // make sure we don't leak memory
     QVERIFY(QResource::unregisterResource(m_runtimeResourceRcc));
+    QVERIFY(!QFile::exists(":/runtime_resource/search_file.txt"));
+    QVERIFY(QFile::exists(":/secondary_root/runtime_resource/search_file.txt"));
     auto resourcePtr = reinterpret_cast<const uchar *>(m_runtimeResourceData.constData());
     QVERIFY(QResource::unregisterResource(resourcePtr, "/secondary_root/"));
 }
@@ -123,10 +126,15 @@ void tst_QResourceEngine::compressedResource_data()
 
     QTest::newRow("uncompressed")
             << QFINDTESTDATA("uncompressed.rcc") << int(QResource::NoCompression) << true;
+#ifndef QT_NO_COMPRESS
+    constexpr bool hasCompression = true;
+#else
+    constexpr bool hasCompression = false;
+#endif
     QTest::newRow("zlib")
-            << QFINDTESTDATA("zlib.rcc") << int(QResource::ZlibCompression) << true;
+            << QFINDTESTDATA("zlib.rcc") << int(QResource::ZlibCompression) << hasCompression;
     QTest::newRow("zstd")
-            << QFINDTESTDATA("zstd.rcc") << int(QResource::ZstdCompression) << QT_CONFIG(zstd);
+            << QFINDTESTDATA("zstd.rcc") << int(QResource::ZstdCompression) << hasCompression;
 }
 
 // Note: generateResource.sh parses this line. Make sure it's a simple number.
@@ -632,6 +640,41 @@ void tst_QResourceEngine::checkUnregisterResource()
     QVERIFY(!QResource::unregisterResource(rcc_file, root));
     QVERIFY(!QFile::exists(file_check));
     QCOMPARE((int)fileInfo.size(), size);
+}
+
+void tst_QResourceEngine::mountedResourceLookup()
+{
+    const auto *bytes = reinterpret_cast<const uchar *>(m_runtimeResourceData.constData());
+    const QString mount = QStringLiteral("/index_test/sub");
+    const QString path = QStringLiteral(":/index_test/sub/runtime_resource/search_file.txt");
+    QResource missing(path);
+    QVERIFY(!missing.isValid());
+    QVERIFY(!QFile::exists(path));
+    QVERIFY(QResource::registerResource(bytes, mount));
+    QVERIFY(missing.isValid());
+    QVERIFY(QFile::exists(path));
+    QVERIFY(QFile::exists(":/index_test/sub/runtime_resource/../runtime_resource/search_file.txt"));
+    QVERIFY(QDir(":/index_test").entryList().contains("sub"));
+    QVERIFY(!QFile::exists(":/index_test/sub2/runtime_resource/search_file.txt"));
+    QResource held(path);
+    QVERIFY(held.isValid());
+    const QByteArray contents = held.uncompressedData();
+    QVERIFY(!contents.isEmpty());
+    {
+        QFile file(path);
+        QVERIFY(file.open(QFile::ReadOnly));
+        QVERIFY(file.seek(file.size() + 1));
+        QVERIFY(file.atEnd());
+        QVERIFY(file.seek(0));
+        QCOMPARE(file.readAll(), contents);
+    }
+    QVERIFY(!QResource::unregisterResource(bytes, mount));
+    QVERIFY(!QFile::exists(path));
+    QCOMPARE(held.uncompressedData(), contents);
+    QVERIFY(QResource::registerResource(bytes, mount));
+    QVERIFY(QFile::exists(path));
+    QVERIFY(QResource::unregisterResource(bytes, mount));
+    QVERIFY(!QFile::exists(path));
 }
 
 void tst_QResourceEngine::doubleSlashInRoot()

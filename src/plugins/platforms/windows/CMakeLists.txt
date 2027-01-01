@@ -93,10 +93,19 @@ qt_internal_add_resource(QWindowsIntegrationPlugin "openglblacklists"
 qt_internal_extend_target(QWindowsIntegrationPlugin CONDITION QT_FEATURE_opengl
     SOURCES
         qwindowsglcontext.cpp qwindowsglcontext.h
+        qwindowseglcontext.cpp qwindowseglcontext.h
         qwindowsopenglcontext.h
     LIBRARIES
         Qt::OpenGLPrivate
 )
+
+if(QT_FEATURE_opengl AND QT_STATIC_ANGLE)
+    find_library(ANGLE_EGL_LIBRARY NAMES libEGL REQUIRED)
+    find_library(ANGLE_GLES_LIBRARY NAMES libGLESv2 REQUIRED)
+    target_compile_definitions(QWindowsIntegrationPlugin PRIVATE QT_STATIC_ANGLE)
+    target_link_libraries(QWindowsIntegrationPlugin PRIVATE
+        "${ANGLE_EGL_LIBRARY}" "${ANGLE_GLES_LIBRARY}" dxguid d3d11 dxgi setupapi version synchronization)
+endif()
 
 qt_internal_extend_target(QWindowsIntegrationPlugin CONDITION QT_FEATURE_opengl AND NOT QT_FEATURE_dynamicgl
     LIBRARIES

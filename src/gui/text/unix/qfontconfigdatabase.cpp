@@ -26,6 +26,9 @@
 #include <fontconfig/fcfreetype.h>
 #endif
 
+#include <map>
+#include <utility>
+
 QT_BEGIN_NAMESPACE
 
 using namespace Qt::StringLiterals;
@@ -378,32 +381,60 @@ static inline bool requiresOpenType(int writingSystem)
             || writingSystem == QFontDatabase::Khmer || writingSystem == QFontDatabase::Nko);
 }
 
-static void populateFromPattern(FcPattern *pattern,
-                                QFontDatabasePrivate::ApplicationFont *applicationFont = nullptr,
-                                FT_Face face = nullptr,
-                                QFontconfigDatabase *db = nullptr)
+static const char *patternString(const FcPattern *pattern, const char *object, int index = 0)
 {
-    QString familyName;
-    QString familyNameLang;
     FcChar8 *value = nullptr;
+    if (FcPatternGetString(pattern, object, index, &value) == FcResultMatch)
+        return reinterpret_cast<const char *>(value);
+    return nullptr;
+}
+
+template <typename FaceCallback, typename AliasCallback>
+static void forEachFamilyName(const FcPattern *pattern, FaceCallback registerFace,
+                             AliasCallback registerAlias)
+{
+    const char *primary = patternString(pattern, FC_FAMILY);
+    if (!primary)
+        return;
+
+    const QString familyName = QString::fromUtf8(primary);
+    registerFace(familyName, 0);
+
+    const char *altFamily = patternString(pattern, FC_FAMILY, 1);
+    if (!altFamily)
+        return;
+
+    const QByteArrayView style(patternString(pattern, FC_STYLE));
+    const QByteArrayView language(patternString(pattern, FC_FAMILYLANG));
+    for (int i = 1; altFamily; altFamily = patternString(pattern, FC_FAMILY, ++i)) {
+        const QString alias = QString::fromUtf8(altFamily);
+        const QByteArrayView altStyle(patternString(pattern, FC_STYLE, i));
+        const QByteArrayView altLanguage(patternString(pattern, FC_FAMILYLANG, i));
+
+        // A different style in the same language is a subfamily, rather than a
+        // localized name for the primary family. Only its own faces belong there.
+        if (!altStyle.isNull() && altStyle != style
+            && (altLanguage.isNull() || altLanguage == language)) {
+            registerFace(alias, i);
+        } else {
+            registerAlias(familyName, alias);
+        }
+    }
+}
+
+static void populateFromPattern(const FcPattern *pattern, const QString &familyName,
+                               int nameIndex, const QString &foundry,
+                               QFontDatabasePrivate::ApplicationFont *applicationFont = nullptr,
+                               FT_Face face = nullptr)
+{
     int weight_value;
     int slant_value;
     int spacing_value;
     int width_value;
     FcChar8 *file_value;
     int indexValue;
-    FcChar8 *foundry_value;
-    FcChar8 *style_value;
     FcBool scalable;
     FcBool antialias;
-
-    if (FcPatternGetString(pattern, FC_FAMILY, 0, &value) != FcResultMatch)
-        return;
-
-    familyName = QString::fromUtf8((const char *)value);
-
-    if (FcPatternGetString(pattern, FC_FAMILYLANG, 0, &value) == FcResultMatch)
-        familyNameLang = QString::fromUtf8((const char *)value);
 
     slant_value = FC_SLANT_ROMAN;
     weight_value = FC_WEIGHT_REGULAR;
@@ -427,10 +458,6 @@ static void populateFromPattern(FcPattern *pattern,
         indexValue = 0;
     if (FcPatternGetBool(pattern, FC_SCALABLE, 0, &scalable) != FcResultMatch)
         scalable = FcTrue;
-    if (FcPatternGetString(pattern, FC_FOUNDRY, 0, &foundry_value) != FcResultMatch)
-        foundry_value = nullptr;
-    if (FcPatternGetString(pattern, FC_STYLE, 0, &style_value) != FcResultMatch)
-        style_value = nullptr;
     if (FcPatternGetBool(pattern,FC_ANTIALIAS,0,&antialias) != FcResultMatch)
         antialias = true;
 
@@ -501,7 +528,7 @@ static void populateFromPattern(FcPattern *pattern,
 
     // Note: stretch should really be an int but registerFont incorrectly uses an enum
     QFont::Stretch stretch = QFont::Stretch(stretchFromFcWidth(width_value));
-    QString styleName = style_value ? QString::fromUtf8((const char *) style_value) : QString();
+    const QString styleName = QString::fromUtf8(patternString(pattern, FC_STYLE, nameIndex));
 
     if (applicationFont != nullptr) {
         QFontDatabasePrivate::ApplicationFont::Properties properties;
@@ -514,93 +541,19 @@ static void populateFromPattern(FcPattern *pattern,
         applicationFont->properties.append(properties);
     }
 
-    {
-        FontFile *fontFile = new FontFile;
-        fontFile->fileName = fileName;
-        fontFile->indexValue = indexValue;
-        QPlatformFontDatabase::registerFont(familyName,
-                                            styleName,
-                                            QLatin1StringView((const char *)foundry_value),
-                                            weight,
-                                            style,
-                                            stretch,
-                                            antialias,
-                                            scalable,
-                                            pixel_size,
-                                            fixedPitch,
-                                            colorFont,
-                                            writingSystems,
-                                            fontFile);
+    FontFile *fontFile = new FontFile;
+    fontFile->fileName = fileName;
+    fontFile->indexValue = indexValue;
+    QPlatformFontDatabase::registerFont(familyName, styleName, foundry, weight, style, stretch,
+                                       antialias, scalable, pixel_size, fixedPitch, colorFont,
+                                       writingSystems, fontFile);
+    if (applicationFont != nullptr && face != nullptr) {
+        QFreeTypeFontDatabase::addNamedInstancesForFace(face, indexValue, familyName, styleName,
+                                                       weight, stretch, style, fixedPitch, colorFont,
+                                                       writingSystems,
+                                                       QByteArray((const char *)file_value),
+                                                       applicationFont->data);
     }
-    if (applicationFont != nullptr && face != nullptr && db != nullptr) {
-        db->addNamedInstancesForFace(face,
-                                     indexValue,
-                                     familyName,
-                                     styleName,
-                                     weight,
-                                     stretch,
-                                     style,
-                                     fixedPitch,
-                                     colorFont,
-                                     writingSystems,
-                                     QByteArray((const char*)file_value),
-                                     applicationFont->data);
-    }
-
-//        qDebug() << familyName << (const char *)foundry_value << weight << style << &writingSystems << scalable << true << pixel_size;
-
-    for (int k = 1; FcPatternGetString(pattern, FC_FAMILY, k, &value) == FcResultMatch; ++k) {
-        const QString altFamilyName = QString::fromUtf8((const char *)value);
-        // Extra family names can be aliases or subfamilies.
-        // If it is a subfamily, register it as a separate font, so only members of the subfamily are
-        // matched when the subfamily is requested.
-        QString altStyleName;
-        if (FcPatternGetString(pattern, FC_STYLE, k, &value) == FcResultMatch)
-            altStyleName = QString::fromUtf8((const char *)value);
-        else
-            altStyleName = styleName;
-
-        QString altFamilyNameLang;
-        if (FcPatternGetString(pattern, FC_FAMILYLANG, k, &value) == FcResultMatch)
-            altFamilyNameLang = QString::fromUtf8((const char *)value);
-        else
-            altFamilyNameLang = familyNameLang;
-
-        if (familyNameLang == altFamilyNameLang && altStyleName != styleName) {
-            if (applicationFont != nullptr) {
-                QFontDatabasePrivate::ApplicationFont::Properties properties;
-                properties.familyName = altFamilyName;
-                properties.styleName = altStyleName;
-                properties.weight = weight;
-                properties.style = style;
-                properties.stretch = stretch;
-
-                applicationFont->properties.append(properties);
-            }
-
-            {
-                FontFile *altFontFile = new FontFile;
-                altFontFile->fileName = fileName;
-                altFontFile->indexValue = indexValue;
-                QPlatformFontDatabase::registerFont(altFamilyName,
-                                                    altStyleName,
-                                                    QLatin1StringView((const char *)foundry_value),
-                                                    weight,
-                                                    style,
-                                                    stretch,
-                                                    antialias,
-                                                    scalable,
-                                                    pixel_size,
-                                                    fixedPitch,
-                                                    colorFont,
-                                                    writingSystems,
-                                                    altFontFile);
-            }
-        } else {
-            QPlatformFontDatabase::registerAliasToFontFamily(familyName, altFamilyName);
-        }
-    }
-
 }
 
 static bool isDprScaling()
@@ -608,16 +561,47 @@ static bool isDprScaling()
     return !qFuzzyCompare(qApp->devicePixelRatio(), qreal(1.0));
 }
 
+struct QFontconfigDatabase::FontIndex
+{
+    struct Face
+    {
+        std::shared_ptr<FcPattern> pattern;
+        int nameIndex;
+        QString foundry;
+    };
+
+    enum class GenericFamily { None, Proportional, FixedPitch };
+    struct Family
+    {
+        QList<Face> faces;
+        GenericFamily generic = GenericFamily::None;
+    };
+
+    struct CaseInsensitiveLess
+    {
+        bool operator()(const QString &lhs, const QString &rhs) const
+        {
+            return lhs.compare(rhs, Qt::CaseInsensitive) < 0;
+        }
+    };
+    std::map<QString, Family, CaseInsensitiveLess> families;
+};
+
+QFontconfigDatabase::QFontconfigDatabase() = default;
+
 QFontconfigDatabase::~QFontconfigDatabase()
 {
+    m_fontIndex.reset();
     FcConfigDestroy(FcConfigGetCurrent());
 }
 
 void QFontconfigDatabase::populateFontDatabase()
 {
+    Q_ASSERT(!m_fontIndex);
+    m_fontIndex = std::make_unique<FontIndex>();
     FcInit();
-    FcFontSet  *fonts;
 
+    FcFontSet *fontSet;
     {
         FcObjectSet *os = FcObjectSetCreate();
         FcPattern *pattern = FcPatternCreate();
@@ -645,54 +629,81 @@ void QFontconfigDatabase::populateFontDatabase()
         FcPatternAddBool(pattern, FC_VARIABLE, FcFalse);
 #endif
 
-        fonts = FcFontList(nullptr, pattern, os);
+        fontSet = FcFontList(nullptr, pattern, os);
         FcObjectSetDestroy(os);
         FcPatternDestroy(pattern);
-        if (!fonts)
-            return;
     }
+    if (!fontSet)
+        return;
 
-    for (int i = 0; i < fonts->nfont; i++)
-        populateFromPattern(fonts->fonts[i]);
+    // Keep Fontconfig's ordering and its choice of localized primary names, but
+    // only build a family index here. In particular, aliases have to be
+    // registered before Qt can find a family to populate.
+    for (int i = 0; i < fontSet->nfont; ++i) {
+        FcPattern *font = fontSet->fonts[i];
+        const QString foundry = QString::fromLatin1(patternString(font, FC_FOUNDRY));
+        std::shared_ptr<FcPattern> retainedPattern;
+        forEachFamilyName(font, [&](const QString &familyName, int nameIndex) {
+            auto &faces = m_fontIndex->families[familyName].faces;
+            for (auto it = faces.crbegin(); it != faces.crend() && it->pattern.get() == font; ++it) {
+                if (qstrcmp(patternString(font, FC_STYLE, it->nameIndex),
+                            patternString(font, FC_STYLE, nameIndex)) == 0) {
+                    return;
+                }
+            }
 
-    FcFontSetDestroy (fonts);
-
-    struct FcDefaultFont {
-        const char *qtname;
-        const char *rawname;
-        bool fixed;
-    };
-    const FcDefaultFont defaults[] = {
-        { "Serif", "serif", false },
-        { "Sans Serif", "sans-serif", false },
-        { "Monospace", "monospace", true },
-        { nullptr, nullptr, false }
-    };
-    const FcDefaultFont *f = defaults;
-    // aliases only make sense for 'common', not for any of the specials
-    QSupportedWritingSystems ws;
-    ws.setSupported(QFontDatabase::Latin);
-
-    while (f->qtname) {
-        QString familyQtName = QString::fromLatin1(f->qtname);
-        registerFont(familyQtName,QString(),QString(),QFont::Normal,QFont::StyleNormal,QFont::Unstretched,true,true,0,f->fixed,false,ws,nullptr);
-        registerFont(familyQtName,QString(),QString(),QFont::Normal,QFont::StyleItalic,QFont::Unstretched,true,true,0,f->fixed,false,ws,nullptr);
-        registerFont(familyQtName,QString(),QString(),QFont::Normal,QFont::StyleOblique,QFont::Unstretched,true,true,0,f->fixed,false,ws,nullptr);
-        ++f;
+            if (!retainedPattern) {
+                // The charset participates in FcFontList's ordering and
+                // deduplication, but Qt only needs the language set below.
+                FcPatternDel(font, FC_CHARSET);
+                FcPatternReference(font);
+                retainedPattern = std::shared_ptr<FcPattern>(font, FcPatternDestroy);
+            }
+            faces.append({retainedPattern, nameIndex, registerFontFamily(familyName, foundry)});
+        }, registerAliasToFontFamily);
     }
+    FcFontSetDestroy(fontSet);
 
-    //QPA has very lazy population of the font db. We want it to be initialized when
-    //QApplication is constructed, so that the population procedure can do something like this to
-    //set the default font
-//    const FcDefaultFont *s = defaults;
-//    QFont font("Sans Serif");
-//    font.setPointSize(9);
-//    QApplication::setFont(font);
+    using GenericFamily = FontIndex::GenericFamily;
+    const auto registerGeneric = [this](const QString &family, GenericFamily kind) {
+        registerFontFamily(family);
+        m_fontIndex->families[family].generic = kind;
+    };
+    registerGeneric(u"Serif"_s, GenericFamily::Proportional);
+    registerGeneric(u"Sans Serif"_s, GenericFamily::Proportional);
+    registerGeneric(u"Monospace"_s, GenericFamily::FixedPitch);
+}
+
+void QFontconfigDatabase::populateFamily(const QString &familyName)
+{
+    if (!m_fontIndex)
+        return;
+
+    // Extract the entry so repeated lookups cannot register the same faces and
+    // the retained patterns are released as soon as their last family is loaded.
+    auto family = m_fontIndex->families.extract(familyName);
+    if (family.empty())
+        return;
+
+    for (const auto &face : std::as_const(family.mapped().faces))
+        populateFromPattern(face.pattern.get(), family.key(), face.nameIndex, face.foundry);
+
+    using GenericFamily = FontIndex::GenericFamily;
+    const GenericFamily generic = family.mapped().generic;
+    if (generic != GenericFamily::None) {
+        QSupportedWritingSystems ws;
+        ws.setSupported(QFontDatabase::Latin);
+        for (auto style : { QFont::StyleNormal, QFont::StyleItalic, QFont::StyleOblique }) {
+            registerFont(family.key(), {}, {}, QFont::Normal, style, QFont::Unstretched,
+                         true, true, 0, generic == GenericFamily::FixedPitch, false, ws, nullptr);
+        }
+    }
 }
 
 void QFontconfigDatabase::invalidate()
 {
-    // Clear app fonts.
+    m_fontIndex.reset();
+    // Qt will add any surviving application fonts again after rebuilding the index.
     FcConfigAppFontClear(nullptr);
 }
 
@@ -935,6 +946,13 @@ QStringList QFontconfigDatabase::addApplicationFont(const QByteArray &fontData, 
 {
     QStringList families;
 
+    // Adding an application font is also possible before the first database
+    // query, or immediately after invalidation. Build the index and restore
+    // surviving application fonts before adding the new one. During replay the
+    // index is already present, so this does not reenter database population.
+    if (!m_fontIndex)
+        QFontDatabasePrivate::ensureFontDatabase();
+
     if (applicationFont != nullptr)
         applicationFont->properties.clear();
 
@@ -958,12 +976,17 @@ QStringList QFontconfigDatabase::addApplicationFont(const QByteArray &fontData, 
         if (!pattern)
             return families;
 
-        FcChar8 *fam = nullptr;
-        if (FcPatternGetString(pattern, FC_FAMILY, 0, &fam) == FcResultMatch) {
-            QString family = QString::fromUtf8(reinterpret_cast<const char *>(fam));
-            families << family;
-        }
-        populateFromPattern(pattern, applicationFont, face, this);
+        const QString foundry = QString::fromLatin1(patternString(pattern, FC_FOUNDRY));
+        forEachFamilyName(pattern, [&](const QString &familyName, int nameIndex) {
+            // registerFont() marks its family as fully populated. Load pending
+            // system styles first, then let the application font take precedence
+            // if it registers the same style.
+            populateFamily(familyName);
+            if (nameIndex == 0)
+                families.append(familyName);
+            populateFromPattern(pattern, familyName, nameIndex, foundry, applicationFont,
+                                nameIndex == 0 ? face : nullptr);
+        }, registerAliasToFontFamily);
 
         if (face)
             FT_Done_Face(face);

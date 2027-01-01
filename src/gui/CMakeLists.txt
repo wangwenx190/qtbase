@@ -292,6 +292,7 @@ qt_internal_add_module(Gui
         ../3rdparty/D3D12MemoryAllocator
     LIBRARIES
         Qt::CorePrivate
+        Qt::BundledLcms2
     PUBLIC_LIBRARIES
         Qt::Core
     PRIVATE_MODULE_INTERFACE
@@ -564,8 +565,13 @@ if(QT_FEATURE_egl)
     qt_find_package(EGL MODULE)
 endif()
 
+qt_internal_extend_target(Gui
+    SOURCES opengl/platform/egl/qeglselection_p.h
+)
+
 qt_internal_extend_target(Gui CONDITION QT_FEATURE_egl
     SOURCES
+        opengl/platform/egl/qeglapi.cpp opengl/platform/egl/qeglapi_p.h
         opengl/platform/egl/qeglconvenience.cpp opengl/platform/egl/qeglconvenience_p.h
         opengl/platform/egl/qeglstreamconvenience.cpp opengl/platform/egl/qeglstreamconvenience_p.h
         opengl/platform/egl/qt_egl_p.h
@@ -942,21 +948,9 @@ qt_internal_extend_target(Gui CONDITION ANDROID AND TEST_architecture_arch STREQ
         QT_COMPILER_SUPPORTS_SSE4_2
 )
 
-qt_internal_extend_target(Gui CONDITION QT_FEATURE_system_zlib
+qt_internal_extend_target(Gui
     LIBRARIES
-        WrapZLIB::WrapZLIB
-)
-
-qt_internal_extend_target(Gui CONDITION NOT QT_FEATURE_system_zlib
-    INCLUDE_DIRECTORIES
-        ../3rdparty/zlib/src
-    ATTRIBUTION_FILE_DIR_PATHS
-        ../3rdparty/zlib
-)
-
-qt_internal_extend_target(Gui CONDITION NOT QT_FEATURE_system_zlib
-    LIBRARIES
-        Qt::Core
+        Qt::ZlibPrivate
 )
 
 qt_internal_extend_target(Gui CONDITION QT_FEATURE_undocommand

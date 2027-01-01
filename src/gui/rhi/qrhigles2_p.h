@@ -678,6 +678,8 @@ struct QGles2CommandBuffer : public QRhiCommandBuffer
     bool passStorageAccessFragmentOnly;
     double lastGpuTime = 0;
     QRhiRenderTarget *currentTarget;
+    std::optional<QRhiViewport> currentViewport;
+    std::optional<QRhiScissor> currentScissor;
     QRhiGraphicsPipeline *currentGraphicsPipeline;
     QRhiComputePipeline *currentComputePipeline;
     uint currentPipelineGeneration;
@@ -786,6 +788,8 @@ struct QGles2CommandBuffer : public QRhiCommandBuffer
         resetCachedState();
     }
     void resetCachedState() {
+        currentViewport.reset();
+        currentScissor.reset();
         currentGraphicsPipeline = nullptr;
         currentComputePipeline = nullptr;
         currentPipelineGeneration = 0;

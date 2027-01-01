@@ -10,7 +10,28 @@
 #  include "gzguts.h"
 #endif
 
-z_const char * const z_errmsg[10] = {
+/* Check, when building zlib, that the sizes the compiler predefines, from
+   which Z_U4 and Z_U8 are found, agree with limits.h. */
+#if defined(STDC) && !defined(Z_SOLO) && defined(__CHAR_BIT__) && \
+    defined(__SIZEOF_SHORT__) && defined(__SIZEOF_INT__) && \
+    defined(__SIZEOF_LONG__)
+#  include <limits.h>
+#  if __CHAR_BIT__ != CHAR_BIT || \
+      (__SIZEOF_SHORT__ == 4) != (USHRT_MAX == 0xffffffffUL) || \
+      (__SIZEOF_INT__ == 4) != (UINT_MAX == 0xffffffffUL) || \
+      (__SIZEOF_LONG__ == 4) != (ULONG_MAX == 0xffffffffUL) || \
+      (__SIZEOF_INT__ == 8) != (UINT_MAX == 0xffffffffffffffff) || \
+      (__SIZEOF_LONG__ == 8) != (ULONG_MAX == 0xffffffffffffffff)
+#    error predefined integer sizes disagree with limits.h
+#  endif
+#  if defined(__SIZEOF_LONG_LONG__) && defined(ULLONG_MAX)
+#    if (__SIZEOF_LONG_LONG__ == 8) != (ULLONG_MAX == 0xffffffffffffffff)
+#      error predefined integer sizes disagree with limits.h
+#    endif
+#  endif
+#endif
+
+ZLIB_INTERNAL z_const char * const z_errmsg[10] = {
     (z_const char *)"need dictionary",     /* Z_NEED_DICT       2  */
     (z_const char *)"stream end",          /* Z_STREAM_END      1  */
     (z_const char *)"",                    /* Z_OK              0  */
@@ -73,6 +94,8 @@ uLong ZEXPORT zlibCompileFlags(void) {
 #ifdef DYNAMIC_CRC_TABLE
     flags += 1 << 13;
 #endif
+    flags += (uLong)adler32_simd_built() << 14;
+    flags += (uLong)crc32_hw_built() << 15;
 #ifdef NO_GZCOMPRESS
     flags += 1L << 16;
 #endif
@@ -119,6 +142,58 @@ uLong ZEXPORT zlibCompileFlags(void) {
 #endif
     return flags;
 }
+
+#ifdef Z_HWCAP
+#include <sys/auxv.h>
+#ifndef AT_HWCAP
+#  define AT_HWCAP 16
+#endif
+#ifndef AT_HWCAP2
+#  define AT_HWCAP2 26
+#endif
+
+/* hwcap2 true returns the AT_HWCAP2 bits, otherwise the AT_HWCAP bits. */
+unsigned long ZLIB_INTERNAL z_hwcap(int hwcap2) {
+    unsigned long bits;
+
+#ifdef Z_AUXV
+    bits = getauxval(hwcap2 ? AT_HWCAP2 : AT_HWCAP);
+#else
+    if (elf_aux_info(hwcap2 ? AT_HWCAP2 : AT_HWCAP, &bits,
+                     (int)sizeof(bits)) != 0)
+        bits = 0;
+#endif
+    return bits;
+}
+#endif
+
+#ifdef Z_HWPROBE
+/* Return the value of key from the Linux riscv_hwprobe system call (258) for
+   all processors, or 0 on failure. */
+unsigned long ZLIB_INTERNAL z_hwprobe(long key) {
+    long pair[2];               /* struct riscv_hwprobe: key, value */
+    register long a0 __asm__("a0");
+    register long a1 __asm__("a1");
+    register long a2 __asm__("a2");
+    register long a3 __asm__("a3");
+    register long a4 __asm__("a4");
+    register long a7 __asm__("a7");
+
+    pair[0] = key;
+    pair[1] = 0;
+    a0 = (long)pair;
+    a1 = 1;                     /* one pair */
+    a2 = 0;                     /* all processors */
+    a3 = 0;
+    a4 = 0;                     /* flags */
+    a7 = 258;                   /* __NR_riscv_hwprobe */
+    __asm__ __volatile__("ecall"
+                         : "+r"(a0)
+                         : "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a7)
+                         : "memory");
+    return a0 == 0 && pair[0] == key ? (unsigned long)pair[1] : 0;
+}
+#endif
 
 #ifdef ZLIB_DEBUG
 #include <stdlib.h>

@@ -20,8 +20,67 @@
 #include <QtCore/private/qsimd_p.h>
 
 #include <qdebug.h>
+#include <lcms2.h>
 
 QT_BEGIN_NAMESPACE
+
+static cmsUInt32Number iccFormat(QColorSpace::ColorModel model)
+{
+    static_assert(sizeof(QColorVector) == 4 * sizeof(float));
+    switch (model) {
+    case QColorSpace::ColorModel::Rgb: return TYPE_RGBA_FLT;
+    case QColorSpace::ColorModel::Cmyk: return TYPE_CMYK_FLT;
+    case QColorSpace::ColorModel::Gray: return TYPE_GRAY_FLT | EXTRA_SH(3);
+    default: return 0;
+    }
+}
+
+bool QColorTransformPrivate::initIcc(const QByteArray &input, const QByteArray &output,
+                                    QColorSpace::RenderingIntent renderingIntent, bool compensate)
+{
+    using Profile = std::unique_ptr<void, decltype(&cmsCloseProfile)>;
+    auto open = [](const QByteArray &bytes) {
+        if (bytes.isEmpty() || quint64(bytes.size()) > std::numeric_limits<cmsUInt32Number>::max())
+            return Profile(nullptr, cmsCloseProfile);
+        return Profile(cmsOpenProfileFromMem(bytes.constData(), cmsUInt32Number(bytes.size())),
+                       cmsCloseProfile);
+    };
+    auto in = open(input);
+    auto out = open(output);
+    if (!in || !out)
+        return false;
+
+    // The compiled pipeline owns its stages. Neither the profile data nor a
+    // mutable last-pixel cache is shared by concurrent image conversions.
+    const cmsUInt32Number flags = cmsFLAGS_NOCACHE | (compensate ? cmsFLAGS_BLACKPOINTCOMPENSATION : 0);
+    auto handle = cmsCreateTransform(in.get(), iccFormat(colorSpaceIn->colorModel),
+                                     out.get(), iccFormat(colorSpaceOut->colorModel),
+                                     cmsUInt32Number(renderingIntent), flags);
+    if (!handle)
+        return false;
+    iccTransform.reset(handle, cmsDeleteTransform);
+    intent = renderingIntent;
+    blackPointCompensation = compensate;
+    return true;
+}
+
+void QColorTransformPrivate::applyIcc(QColorVector *colors, qsizetype count) const
+{
+    using Model = QColorSpace::ColorModel;
+    // Little CMS expresses floating-point ink coverage in percent.
+    if (colorSpaceIn->colorModel == Model::Cmyk) {
+        for (qsizetype i = 0; i < count; ++i)
+            colors[i] = colors[i] * 100.0f;
+    }
+    cmsDoTransform(iccTransform.get(), colors, colors, cmsUInt32Number(count));
+    if (colorSpaceOut->colorModel == Model::Cmyk) {
+        for (qsizetype i = 0; i < count; ++i)
+            colors[i] = colors[i] * 0.01f;
+    } else if (colorSpaceOut->colorModel == Model::Gray) {
+        for (qsizetype i = 0; i < count; ++i)
+            colors[i].y = colors[i].z = colors[i].x;
+    }
+}
 
 void QColorTransformPrivate::updateLutsIn() const
 {
@@ -134,6 +193,12 @@ bool QColorTransform::compare(const QColorTransform &other) const
         return true;
     if (bool(d) != bool(other.d))
         return d ? d->isIdentity() : other.d->isIdentity();
+    if (bool(d->iccTransform) != bool(other.d->iccTransform) || d->intent != other.d->intent
+        || d->blackPointCompensation != other.d->blackPointCompensation)
+        return false;
+    if (d->iccTransform && (d->colorSpaceIn->iccProfile != other.d->colorSpaceIn->iccProfile
+                            || d->colorSpaceOut->iccProfile != other.d->colorSpaceOut->iccProfile))
+        return false;
     if (d->colorMatrix != other.d->colorMatrix)
         return false;
     if (bool(d->colorSpaceIn) != bool(other.d->colorSpaceIn))
@@ -1723,6 +1788,11 @@ static void visitElement(const QColorCLUT &element, QColorVector *buffer, const 
 */
 QColorVector QColorTransformPrivate::map(QColorVector c) const
 {
+    if (iccTransform) {
+        applyIcc(&c, 1);
+        clampIfNeeded<DoClamp>(&c, 1);
+        return c;
+    }
     if (colorSpaceIn->isThreeComponentMatrix()) {
         if (colorSpaceIn->lut.generated.loadAcquire()) {
             c.x = colorSpaceIn->lut[0]->toLinear(c.x);
@@ -1781,6 +1851,10 @@ QColorVector QColorTransformPrivate::map(QColorVector c) const
 */
 QColorVector QColorTransformPrivate::mapExtended(QColorVector c) const
 {
+    if (iccTransform) {
+        applyIcc(&c, 1);
+        return c;
+    }
     if (colorSpaceIn->isThreeComponentMatrix()) {
         c.x = colorSpaceIn->trc[0].applyExtended(c.x);
         c.y = colorSpaceIn->trc[1].applyExtended(c.y);
@@ -1971,12 +2045,35 @@ void QColorTransformPrivate::pcsAdapt(QColorVector *buffer, qsizetype count) con
 template<typename D, typename S>
 void QColorTransformPrivate::apply(D *dst, const S *src, qsizetype count, TransformFlags flags) const
 {
+    Q_DECL_UNINITIALIZED QUninitialized<QColorVector, WorkBlockSize> buffer;
+    if (iccTransform && (!IsGrayscale<D> || colorSpaceOut->colorModel == QColorSpace::ColorModel::Gray)) {
+        for (qsizetype i = 0; i < count; i += WorkBlockSize) {
+            const qsizetype len = qMin(count - i, WorkBlockSize);
+            if (flags & InputPremultiplied)
+                loadPremultipliedLUT(buffer, src + i, len);
+            else
+                loadUnpremultipliedLUT(buffer, src + i, len);
+            applyIcc(buffer, len);
+            if constexpr (IsGrayscale<D>) {
+                constexpr auto max = std::numeric_limits<D>::max();
+                for (qsizetype j = 0; j < len; ++j)
+                    dst[i + j] = D(qRound(std::clamp(buffer[j].x, 0.f, 1.f) * max));
+            } else {
+                if constexpr (!UnclampedValues<D>)
+                    clampIfNeeded<DoClamp>(buffer, len);
+                if (flags & OutputPremultiplied)
+                    storePremultipliedLUT(dst + i, src + i, buffer, len);
+                else
+                    storeUnpremultipliedLUT(dst + i, src + i, buffer, len);
+            }
+        }
+        return;
+    }
     if (colorSpaceIn->isThreeComponentMatrix())
         updateLutsIn();
     if (colorSpaceOut->isThreeComponentMatrix())
         updateLutsOut();
 
-    Q_DECL_UNINITIALIZED QUninitialized<QColorVector, WorkBlockSize> buffer;
     qsizetype i = 0;
     while (i < count) {
         const qsizetype len = qMin(count - i, WorkBlockSize);
@@ -2015,6 +2112,8 @@ void QColorTransformPrivate::apply(D *dst, const S *src, qsizetype count, Transf
 */
 void QColorTransformPrivate::prepare()
 {
+    if (iccTransform)
+        return;
     updateLutsIn();
     updateLutsOut();
 }

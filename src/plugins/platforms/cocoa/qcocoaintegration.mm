@@ -24,6 +24,10 @@
 #endif
 #include "qcocoawindowmanager.h"
 
+#if QT_CONFIG(opengl) && QT_CONFIG(egl)
+#include "qcocoaeglcontext.h"
+#endif
+
 #if defined(Q_PROCESSOR_X86_64)
 #  include "../../../../tests/shared/cidetect.h"
 #endif
@@ -138,6 +142,22 @@ QCocoaIntegration::QCocoaIntegration(const QStringList &paramList)
     initResources();
     QMacAutoReleasePool pool;
 
+#ifndef QT_NO_OPENGL
+    const bool useGles = QCoreApplication::testAttribute(Qt::AA_UseOpenGLES);
+    m_conflictingOpenGLAttributes = useGles
+            && QCoreApplication::testAttribute(Qt::AA_UseDesktopOpenGL);
+    if (m_conflictingOpenGLAttributes) {
+        qCritical("Qt::AA_UseDesktopOpenGL and Qt::AA_UseOpenGLES are mutually exclusive. "
+                  "OpenGL context creation is disabled.");
+    } else if (useGles) {
+#if QT_CONFIG(egl)
+        m_eglIntegration.reset(new QCocoaEGLIntegration);
+#else
+        qWarning("Qt::AA_UseOpenGLES on macOS requires Qt to be built with EGL");
+#endif
+    }
+#endif
+
     NSApplication *cocoaApplication = [QNSApplication sharedApplication];
     qt_redirectNSApplicationSendEvent();
 
@@ -239,6 +259,12 @@ bool QCocoaIntegration::hasCapability(QPlatformIntegration::Capability cap) cons
         // layer-backed.
         return false;
     case OpenGL:
+        if (m_conflictingOpenGLAttributes)
+            return false;
+#if QT_CONFIG(egl)
+        if (m_eglIntegration)
+            return m_eglIntegration->isValid();
+#endif
 #if defined(Q_PROCESSOR_ARM)
         if (QOperatingSystemVersion::current() >= QOperatingSystemVersion::MacOSTahoe) {
             // Tahoe has issues with software-backed GL, crashing in common operations
@@ -315,19 +341,43 @@ public:
 
 QPlatformOffscreenSurface *QCocoaIntegration::createPlatformOffscreenSurface(QOffscreenSurface *surface) const
 {
+#if QT_CONFIG(opengl) && QT_CONFIG(egl)
+    if (m_eglIntegration)
+        return m_eglIntegration->createOffscreenSurface(surface);
+#endif
     return new QCocoaOffscreenSurface(surface);
 }
 
 #ifndef QT_NO_OPENGL
+#if QT_CONFIG(egl)
+bool QCocoaIntegration::usesAngle() const
+{
+    return m_eglIntegration && m_eglIntegration->isValid();
+}
+#endif
+
 QPlatformOpenGLContext *QCocoaIntegration::createPlatformOpenGLContext(QOpenGLContext *context) const
 {
+    if (m_conflictingOpenGLAttributes)
+        return nullptr;
+#if QT_CONFIG(egl)
+    if (m_eglIntegration)
+        return m_eglIntegration->createContext(context);
+#endif
     return new QCocoaGLContext(context);
 }
 
 QOpenGLContext *QCocoaIntegration::createOpenGLContext(NSOpenGLContext *nativeContext, QOpenGLContext *shareContext) const
 {
-    if (!nativeContext)
+    if (!nativeContext || m_conflictingOpenGLAttributes)
         return nullptr;
+
+#if QT_CONFIG(egl)
+    if (m_eglIntegration) {
+        qWarning("Cannot adopt an NSOpenGLContext when Qt::AA_UseOpenGLES selects ANGLE");
+        return nullptr;
+    }
+#endif
 
     auto *context = new QOpenGLContext;
     context->setShareContext(shareContext);

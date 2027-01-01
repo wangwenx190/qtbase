@@ -33,13 +33,7 @@ QWaylandEglWindow::QWaylandEglWindow(QWindow *window, QWaylandDisplay *display)
 
 QWaylandEglWindow::~QWaylandEglWindow()
 {
-    if (m_eglSurface) {
-        eglDestroySurface(m_clientBufferIntegration->eglDisplay(), m_eglSurface);
-        m_eglSurface = 0;
-    }
-
-    if (m_waylandEglWindow)
-        wl_egl_window_destroy(m_waylandEglWindow);
+    invalidateSurface();
 }
 
 QWaylandWindow::WindowType QWaylandEglWindow::windowType() const
@@ -99,14 +93,19 @@ void QWaylandEglWindow::createSurface(const QSize &initialSize)
             return;
         }
 
+        const auto display = m_clientBufferIntegration->eglDisplay();
+        const auto &egl = m_clientBufferIntegration->egl();
         const QSurfaceFormat fmt =
                 m_clientBufferIntegration->adjustedFormat(window()->requestedFormat());
-        EGLConfig eglConfig = q_configFromGLFormat(m_clientBufferIntegration->eglDisplay(), fmt);
-        setFormat(q_glFormatFromConfig(m_clientBufferIntegration->eglDisplay(), eglConfig, fmt));
+        EGLConfig eglConfig = q_configFromGLFormat(display, fmt, false, EGL_WINDOW_BIT, egl);
+        setFormat(q_glFormatFromConfig(display, eglConfig, fmt, egl));
 
-        EGLSurface eglSurface = eglCreateWindowSurface(m_clientBufferIntegration->eglDisplay(), eglConfig, (EGLNativeWindowType) eglWindow, 0);
+        EGLSurface eglSurface = egl.isAngle
+                ? egl.createAngleWindowSurface(display, eglConfig, eglWindow, nullptr)
+                : eglCreateWindowSurface(display, eglConfig, (EGLNativeWindowType)eglWindow,
+                                         nullptr);
         if (Q_UNLIKELY(eglSurface == EGL_NO_SURFACE)) {
-            qCWarning(lcQpaWayland, "Could not create EGL surface (EGL error 0x%x)\n", eglGetError());
+            qCWarning(lcQpaWayland, "Could not create EGL surface (EGL error 0x%x)", egl.eglGetError());
             wl_egl_window_destroy(eglWindow);
             return;
         }
@@ -127,7 +126,8 @@ void QWaylandEglWindow::invalidateSurface()
     QMutexLocker lock (&m_eglSurfaceLock);
 
     if (m_eglSurface) {
-        eglDestroySurface(m_clientBufferIntegration->eglDisplay(), m_eglSurface);
+        m_clientBufferIntegration->egl().eglDestroySurface(m_clientBufferIntegration->eglDisplay(),
+                                                            m_eglSurface);
         m_eglSurface = 0;
     }
     if (m_waylandEglWindow) {

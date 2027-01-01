@@ -296,6 +296,7 @@ function(qt_internal_add_tool target_name)
 
     qt_internal_add_target_optimized_flags_for_debug_config_in_parent_scope("${target_name}")
     qt_internal_enable_optimized_tools_lto("${target_name}")
+    qt_internal_enable_clang_release_lto("${target_name}")
 
     if(QT_GENERATE_SBOM)
         _qt_internal_forward_function_args(

@@ -29,6 +29,20 @@
 #include <QtCore/qvarlengtharray.h>
 
 QT_BEGIN_NAMESPACE
+
+namespace QtPrivate {
+// Shared by moc and the runtime. Method matching accepts qualified names
+// as well as their unqualified suffix. Always check the actual candidate.
+inline uint metaNameHash(QByteArrayView name)
+{
+    constexpr uint seed = 2166136261u;
+    uint hash = seed;
+    for (const char c : name)
+        hash = c == ':' ? seed : (hash ^ uchar(c)) * 16777619u;
+    return hash;
+}
+enum MetaNameIndex { PropertyNames, MethodNames, NameTableCount };
+} // namespace QtPrivate
 // ### TODO - QTBUG-87869: wrap in a proper Q_NAMESPACE and use scoped enums, to avoid name clashes
 
 using namespace QtMiscUtils;

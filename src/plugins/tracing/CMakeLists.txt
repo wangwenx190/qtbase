@@ -1,6 +1,7 @@
 # Copyright (C) 2022 The Qt Company Ltd.
 # SPDX-License-Identifier: BSD-3-Clause
 
+#[=[
 function(make_includable input_file output_file)
     get_filename_component(infile "${CMAKE_CURRENT_SOURCE_DIR}/${input_file}" ABSOLUTE)
     set(outfile ${CMAKE_CURRENT_BINARY_DIR}/${output_file})
@@ -30,3 +31,4 @@ qt_internal_extend_target(QCtfTracePlugin CONDITION (QT_FEATURE_cxx17_filesystem
     LINK_OPTIONS
         "-lstdc++fs"
 )
+]=]

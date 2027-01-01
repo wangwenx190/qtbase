@@ -1,9 +1,12 @@
 
                 ChangeLog file for zlib
 
-Changes in 1.4 (Qt)
+Changes in 1.4.0.1 (Qt)
 - This is a stripped down copy of zlib that contains patches to
   make it compile as part of Qt. See also "qtpatches.diff".
+
+Changes in 1.4.0.1 (xx Nov 2026)
+- 
 
 Changes in 1.4 (4 Nov 2026)
 - Change CMake library names on MSVC

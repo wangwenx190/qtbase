@@ -1432,7 +1432,42 @@ QColorTransform QColorSpace::transformationToColorSpace(const QColorSpace &color
         return QColorTransform();
     }
 
-    return d_ptr->transformationToColorSpace(colorspace.d_ptr.get());
+    auto transform = d_ptr->transformationToColorSpace(colorspace.d_ptr.get());
+    // Keep matrix/TRC transforms (including extended HDR values) on the native SIMD path.
+    if (!d_ptr->isThreeComponentMatrix() || !colorspace.d_ptr->isThreeComponentMatrix()) {
+        if (auto *d = QColorTransformPrivate::get(transform))
+            d->initIcc(iccProfile(), colorspace.iccProfile(), RenderingIntent::Perceptual, false);
+    }
+    return transform;
+}
+
+/*!
+    \enum QColorSpace::RenderingIntent
+    Selects the ICC rendering intent for a color transformation.
+    \value Perceptual Preserve visual relationships when compressing the gamut.
+    \value RelativeColorimetric Map the source white point to the target white point.
+    \value Saturation Favor vivid colors.
+    \value AbsoluteColorimetric Preserve the source white point.
+*/
+
+/*!
+    Creates a transform to \a colorspace using the ICC rendering \a intent.
+    Set \a blackPointCompensation to map the black points of the two profiles.
+    If either profile cannot be represented by the ICC engine the native
+    transform is returned and a warning is issued.
+*/
+QColorTransform QColorSpace::transformationToColorSpace(const QColorSpace &colorspace,
+                                                         RenderingIntent intent,
+                                                         bool blackPointCompensation) const
+{
+    if (!isValid() || !colorspace.isValidTarget() || *this == colorspace)
+        return QColorTransform();
+    auto transform = d_ptr->transformationToColorSpace(colorspace.d_ptr.get());
+    if (auto *d = QColorTransformPrivate::get(transform)) {
+        if (!d->initIcc(iccProfile(), colorspace.iccProfile(), intent, blackPointCompensation))
+            qWarning("QColorSpace: ICC transform unavailable, using native color conversion");
+    }
+    return transform;
 }
 
 /*!

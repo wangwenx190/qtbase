@@ -21,8 +21,8 @@ function(find_or_build_bootstrap_names)
     endif()
     add_subdirectory(tools/moc)
     add_subdirectory(tools/rcc)
-    add_subdirectory(tools/tracepointgen)
-    add_subdirectory(tools/tracegen)
+    # add_subdirectory(tools/tracepointgen)
+    # add_subdirectory(tools/tracegen)
     add_subdirectory(tools/cmake_automoc_parser)
 endfunction()
 
@@ -37,10 +37,7 @@ if(QT_FEATURE_regularexpression AND NOT QT_FEATURE_system_pcre2)
 endif()
 qt_install_3rdparty_library_wrap_config_extra_file(BundledPcre2)
 
-if(NOT QT_FEATURE_system_zlib)
-    add_subdirectory(3rdparty/zlib)
-endif()
-qt_install_3rdparty_library_wrap_config_extra_file(BundledZLIB)
+add_subdirectory(3rdparty/zlib)
 
 add_subdirectory(corelib)
 

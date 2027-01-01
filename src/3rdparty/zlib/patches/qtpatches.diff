@@ -1,20 +1,20 @@
 diff --git a/src/ChangeLog b/src/ChangeLog
-index 228a03a..4e397fa 100644
+index 9096ca7..31c927c 100644
 --- a/src/ChangeLog
 +++ b/src/ChangeLog
 @@ -1,6 +1,10 @@
  
                  ChangeLog file for zlib
  
-+Changes in 1.4 (Qt)
++Changes in 1.4.0.1 (Qt)
 +- This is a stripped down copy of zlib that contains patches to
 +  make it compile as part of Qt. See also "qtpatches.diff".
 +
- Changes in 1.4 (4 Nov 2026)
- - Change CMake library names on MSVC
- - Return z_off_t default to long for portability
+ Changes in 1.4.0.1 (xx Nov 2026)
+ - 
+ 
 diff --git a/src/README b/src/README
-index 265c8b4..e49c303 100644
+index b30d5ff..e6eef87 100644
 --- a/src/README
 +++ b/src/README
 @@ -6,6 +6,9 @@ library is described by RFCs (Request for Comments) 1950 to 1952 at
@@ -28,14 +28,16 @@ index 265c8b4..e49c303 100644
  (volunteer to write man pages welcome, contact zlib@gzip.org).  A usage example
  of the library is given in the file test/example.c which also tests that
 diff --git a/src/gzguts.h b/src/gzguts.h
-index df4b0d6..2d8a0b2 100644
+index df4b0d6..d079413 100644
 --- a/src/gzguts.h
 +++ b/src/gzguts.h
-@@ -3,6 +3,12 @@
+@@ -3,6 +3,14 @@
   * For conditions of distribution and use, see copyright notice in zlib.h
   */
  
-+#include <qconfig.h>
++#ifndef QT_BUILD_STANDALONE_ZLIB
++#  include <qconfig.h>
++#endif
 +
 +#ifdef QT_VISIBILITY_AVAILABLE
 +#define HAVE_HIDDEN
@@ -45,7 +47,7 @@ index df4b0d6..2d8a0b2 100644
  #  ifndef _LARGEFILE_SOURCE
  #    define _LARGEFILE_SOURCE 1
 diff --git a/src/zconf.h b/src/zconf.h
-index 3d308f6..4c33c0f 100644
+index f021d24..acc5150 100644
 --- a/src/zconf.h
 +++ b/src/zconf.h
 @@ -8,6 +8,9 @@
@@ -58,7 +60,7 @@ index 3d308f6..4c33c0f 100644
  /*
   * If you *really* need a unique prefix for all types and library functions,
   * compile with -DZ_PREFIX. The "standard" zlib should be compiled without it.
-@@ -147,6 +150,7 @@
+@@ -149,6 +152,7 @@
  #  endif
  #  define zlibCompileFlags      z_zlibCompileFlags
  #  define zlibVersion           z_zlibVersion
@@ -66,7 +68,7 @@ index 3d308f6..4c33c0f 100644
  
  /* all zlib typedefs in zlib.h and zconf.h */
  #  define Byte                  z_Byte
-@@ -443,7 +447,7 @@ typedef uLong FAR uLongf;
+@@ -461,7 +465,7 @@ typedef uLong FAR uLongf;
     typedef unsigned long z_crc_t;
  #endif
  
@@ -76,35 +78,39 @@ index 3d308f6..4c33c0f 100644
  #endif
  
 diff --git a/src/zlib.h b/src/zlib.h
-index c7e50b8..f47bb0a 100644
+index b912374..85f9f29 100644
 --- a/src/zlib.h
 +++ b/src/zlib.h
-@@ -37,11 +37,15 @@
+@@ -37,11 +37,17 @@
  # include "zconf.h"
  #endif
  
-+#include <qglobal.h>
-+#undef ZEXTERN
-+#define ZEXTERN Q_CORE_EXPORT
++#ifndef QT_BUILD_STANDALONE_ZLIB
++#  include <qglobal.h>
++#  undef ZEXTERN
++#  define ZEXTERN Q_CORE_EXPORT
++#endif
 +
  #ifdef __cplusplus
  extern "C" {
  #endif
  
--#define ZLIB_VERSION "1.4"
-+#define ZLIB_VERSION "1.4 (Qt)"
- #define ZLIB_VERNUM 0x1400
+-#define ZLIB_VERSION "1.4.0.1-motley"
++#define ZLIB_VERSION "1.4.0.1-motley (Qt)"
+ #define ZLIB_VERNUM 0x1401
  #define ZLIB_VER_MAJOR 1
  #define ZLIB_VER_MINOR 4
 diff --git a/src/zutil.h b/src/zutil.h
-index a9bc23c..0cf9bec 100644
+index 89038ad..6bec256 100644
 --- a/src/zutil.h
 +++ b/src/zutil.h
-@@ -13,6 +13,12 @@
+@@ -13,6 +13,14 @@
  #ifndef ZUTIL_H
  #define ZUTIL_H
  
-+#include <qconfig.h>
++#ifndef QT_BUILD_STANDALONE_ZLIB
++#  include <qconfig.h>
++#endif
 +
 +#ifdef QT_VISIBILITY_AVAILABLE
 +#define HAVE_HIDDEN
@@ -113,7 +119,7 @@ index a9bc23c..0cf9bec 100644
  #ifdef HAVE_HIDDEN
  #  define ZLIB_INTERNAL __attribute__((visibility ("hidden")))
  #else
-@@ -165,7 +171,7 @@ extern z_const char * const z_errmsg[10]; /* indexed by 2-zlib_error */
+@@ -272,7 +280,7 @@ extern ZLIB_INTERNAL z_const char * const z_errmsg[10];
  #  define OS_CODE 18
  #endif
  

@@ -1356,7 +1356,10 @@ void QRhiD3D11::setViewport(QRhiCommandBuffer *cb, const QRhiViewport &viewport)
     QD3D11CommandBuffer *cbD = QRHI_RES(QD3D11CommandBuffer, cb);
     Q_ASSERT(cbD->recordingPass == QD3D11CommandBuffer::RenderPass);
     Q_ASSERT(cbD->currentTarget);
-    const QSize outputSize = cbD->currentTarget->pixelSize();
+    if (cbD->currentViewport == viewport)
+        return;
+
+    const QSize outputSize = cbD->passPixelSize;
 
     // d3d expects top-left, QRhiViewport is bottom-left
     float x, y, w, h;
@@ -1371,6 +1374,7 @@ void QRhiD3D11::setViewport(QRhiCommandBuffer *cb, const QRhiViewport &viewport)
     cmd.args.viewport.h = h;
     cmd.args.viewport.d0 = viewport.minDepth();
     cmd.args.viewport.d1 = viewport.maxDepth();
+    cbD->currentViewport = viewport;
 }
 
 void QRhiD3D11::setScissor(QRhiCommandBuffer *cb, const QRhiScissor &scissor)
@@ -1378,7 +1382,10 @@ void QRhiD3D11::setScissor(QRhiCommandBuffer *cb, const QRhiScissor &scissor)
     QD3D11CommandBuffer *cbD = QRHI_RES(QD3D11CommandBuffer, cb);
     Q_ASSERT(cbD->recordingPass == QD3D11CommandBuffer::RenderPass);
     Q_ASSERT(cbD->currentTarget);
-    const QSize outputSize = cbD->currentTarget->pixelSize();
+    if (cbD->currentScissor == scissor)
+        return;
+
+    const QSize outputSize = cbD->passPixelSize;
 
     // d3d expects top-left, QRhiScissor is bottom-left
     int x, y, w, h;
@@ -1391,6 +1398,7 @@ void QRhiD3D11::setScissor(QRhiCommandBuffer *cb, const QRhiScissor &scissor)
     cmd.args.scissor.y = y;
     cmd.args.scissor.w = w;
     cmd.args.scissor.h = h;
+    cbD->currentScissor = scissor;
 }
 
 void QRhiD3D11::setBlendConstants(QRhiCommandBuffer *cb, const QColor &c)
@@ -2515,6 +2523,7 @@ void QRhiD3D11::beginPass(QRhiCommandBuffer *cb,
 
     cbD->recordingPass = QD3D11CommandBuffer::RenderPass;
     cbD->currentTarget = rt;
+    cbD->passPixelSize = rt->pixelSize();
 
     cbD->resetCachedState();
 }

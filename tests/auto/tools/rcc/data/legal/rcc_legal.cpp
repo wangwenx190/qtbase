@@ -13,7 +13,7 @@
 #pragma warning (disable: 4711)
 #endif
 
-static const unsigned char qt_resource_data[] = {
+static constexpr const unsigned char qt_resource_data[] = {
   // parentdir.txt
   0x0,0x0,0x0,0x1a,
   0x61,
@@ -22,7 +22,7 @@ static const unsigned char qt_resource_data[] = {
   
 };
 
-static const unsigned char qt_resource_name[] = {
+static constexpr const unsigned char qt_resource_name[] = {
   // parentdir.txt
   0x0,0xd,
   0x6,0x14,0xd1,0x74,
@@ -31,7 +31,7 @@ static const unsigned char qt_resource_name[] = {
   
 };
 
-static const unsigned char qt_resource_struct[] = {
+static constexpr const unsigned char qt_resource_struct[] = {
   // :
   0x0,0x0,0x0,0x0,0x0,0x2,0x0,0x0,0x0,0x1,0x0,0x0,0x0,0x1,
 0x0,0x0,0x0,0x0,0x0,0x0,0x0,0x0,

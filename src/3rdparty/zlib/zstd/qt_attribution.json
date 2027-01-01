@@ -1,0 +1,18 @@
+{
+    "Id": "zstd",
+    "Name": "Zstandard",
+    "QDocModule": "qtcore",
+    "QtUsage": "Used for Zstandard compression and decompression in Qt Core, Qt Network, and rcc.",
+    "SecurityCritical": true,
+
+    "Description": "Lossless compression library for the Zstandard format.",
+    "Homepage": "https://facebook.github.io/zstd/",
+    "Version": "1.6.0",
+    "DownloadLocation": "https://github.com/facebook/zstd/tree/9943ea1f2693dc150750b9b90ab728544431091d",
+    "PURL": "pkg:github/facebook/zstd@9943ea1f2693dc150750b9b90ab728544431091d",
+
+    "License": "BSD 3-Clause License",
+    "LicenseId": "BSD-3-Clause",
+    "LicenseFile": "LICENSE",
+    "Copyright": "Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved."
+}

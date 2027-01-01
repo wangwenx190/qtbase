@@ -688,17 +688,57 @@ bool QMetaObjectPrivate::methodMatch(const QMetaObject *m, const QMetaMethod &me
     return true;
 }
 
+namespace {
+// moc writes two directory offsets into QMetaObject::d.extradata. A nonzero
+// offset selects [mask, bucket starts including end, relative member indices].
+// Dynamic metaobjects and short lists use their original contiguous range.
+struct MetaCandidates
+{
+    const uint *indices;
+    int size;
+    int at(int i) const { return indices ? int(indices[i]) : i; }
+};
+
+// Preserve a property name as a C string until an indexed class needs the
+// hash. Small or dynamic objects can compare directly without a length scan.
+template<typename Name>
+class MetaNameQuery
+{
+public:
+    explicit MetaNameQuery(Name name) : name(name) {}
+    MetaCandidates candidates(const QMetaObject *m, QtPrivate::MetaNameIndex kind, int count)
+    {
+        const auto *directory = static_cast<const uint *>(m->d.extradata);
+        if (!directory || !directory[kind])
+            return { nullptr, count };
+        if (!hashed) {
+            hash = QtPrivate::metaNameHash(name);
+            hashed = true;
+        }
+        const uint *table = directory + directory[kind];
+        const uint mask = *table++;
+        const uint bucket = hash & mask;
+        return { table + mask + 2 + table[bucket], int(table[bucket + 1] - table[bucket]) };
+    }
+private:
+    Name name;
+    uint hash = 0;
+    bool hashed = false;
+};
+} // namespace
+
 /*!
    \internal
    Returns the first method with name \a name found in \a baseObject
  */
 QMetaMethod QMetaObjectPrivate::firstMethod(const QMetaObject *baseObject, QByteArrayView name)
 {
+    MetaNameQuery query(name);
     for (const QMetaObject *currentObject = baseObject; currentObject; currentObject = currentObject->superClass()) {
-        const int start = priv(currentObject->d.data)->methodCount - 1;
-        const int end = 0;
-        for (int i = start; i >= end; --i) {
-            auto candidate = QMetaMethod::fromRelativeMethodIndex(currentObject, i);
+        const auto group = query.candidates(currentObject, QtPrivate::MethodNames,
+                                            priv(currentObject->d.data)->methodCount);
+        for (int pos = group.size - 1; pos >= 0; --pos) {
+            auto candidate = QMetaMethod::fromRelativeMethodIndex(currentObject, group.at(pos));
             if (name == candidate.name())
                 return candidate;
         }
@@ -719,27 +759,33 @@ inline int QMetaObjectPrivate::indexOfMethodRelative(const QMetaObject **baseObj
                                         QSpan<const QArgumentType> types,
                                         QMetaMethod::MethodType what)
 {
+    MetaNameQuery query(name);
     for (const QMetaObject *m = *baseObject; m; m = m->d.superdata) {
         Q_ASSERT(priv(m->d.data)->revision >= 7);
-        int i = 0;
-        int end = 0;
+        int last = 0;
+        int first = 0;
         switch (what) {
         case QMetaMethod::Signal:
-            i = priv(m->d.data)->signalCount - 1;
+            last = priv(m->d.data)->signalCount - 1;
             break;
         case QMetaMethod::Slot:
-            i = priv(m->d.data)->methodCount - 1;
-            end = priv(m->d.data)->signalCount;
+            last = priv(m->d.data)->methodCount - 1;
+            first = priv(m->d.data)->signalCount;
             break;
         case QMetaMethod::Method:
-            i = priv(m->d.data)->methodCount - 1;
+            last = priv(m->d.data)->methodCount - 1;
             break;
         case QMetaMethod::Constructor:
             Q_UNREACHABLE_RETURN(-1);
         }
 
-        // Is iterating backwards here significant?
-        for (; i >= end; --i) {
+        const auto group = query.candidates(m, QtPrivate::MethodNames, last + 1);
+        for (int pos = group.size - 1; pos >= 0; --pos) {
+            const int i = group.at(pos);
+            if (i > last)
+                continue;
+            if (i < first)
+                break;
             auto data = QMetaMethod::fromRelativeMethodIndex(m, i);
             if (methodMatch(m, data, name, types)) {
                 if (QT_VERSION >= QT_VERSION_CHECK(7, 0, 0)
@@ -1173,10 +1219,13 @@ int QMetaObjectPrivate::indexOfEnumerator(const QMetaObject *m, QByteArrayView n
 */
 int QMetaObject::indexOfProperty(const char *name) const
 {
+    MetaNameQuery query(name);
     const QMetaObject *m = this;
     while (m) {
         const QMetaObjectPrivate *d = priv(m->d.data);
-        for (int i = 0; i < d->propertyCount; ++i) {
+        const auto group = query.candidates(m, QtPrivate::PropertyNames, d->propertyCount);
+        for (int pos = 0; pos < group.size; ++pos) {
+            int i = group.at(pos);
             const QMetaProperty::Data data = QMetaProperty::getMetaPropertyData(m, i);
             const char *prop = rawStringData(m, data.name());
             if (strcmp(name, prop) == 0) {
@@ -1692,10 +1741,13 @@ bool QMetaObject::invokeMethodImpl(QObject *obj, const char *member, Qt::Connect
     if (name.isEmpty())
         return false;
 
+    MetaNameQuery query(name);
     const QMetaObject *meta = obj->metaObject();
     for ( ; meta; meta = meta->superClass()) {
         auto priv = QMetaObjectPrivate::get(meta);
-        for (int i = 0; i < priv->methodCount; ++i) {
+        const auto group = query.candidates(meta, QtPrivate::MethodNames, priv->methodCount);
+        for (int pos = 0; pos < group.size; ++pos) {
+            const int i = group.at(pos);
             QMetaMethod m = QMetaMethod::fromRelativeMethodIndex(meta, i);
             if (m.parameterCount() != (paramCount - 1))
                 continue;

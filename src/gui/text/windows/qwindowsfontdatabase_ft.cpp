@@ -316,9 +316,7 @@ static int QT_WIN_CALLBACK storeFont(const LOGFONT *logFont, const TEXTMETRIC *t
 
 bool QWindowsFontDatabaseFT::populateFamilyAliases(const QString &missingFamily)
 {
-    Q_UNUSED(missingFamily);
-
-    if (m_hasPopulatedAliases)
+    if (m_hasPopulatedAliases || missingFamily.isEmpty() || isFamilyPopulated(missingFamily))
         return false;
 
     QStringList families = QFontDatabase::families();
@@ -425,7 +423,6 @@ QStringList QWindowsFontDatabaseFT::fallbacksForFamily(const QString &family,
     result.append(QWindowsFontDatabaseBase::familiesForScript(script));
     result.append(QWindowsFontDatabaseBase::familyForStyleHint(styleHint));
     result.append(QWindowsFontDatabaseBase::extraTryFontsForFamily(family));
-    result.append(QFreeTypeFontDatabase::fallbacksForFamily(family, style, styleHint, script));
 
     qCDebug(lcQpaFonts) << __FUNCTION__ << family << style << styleHint
         << script << result;

@@ -12,6 +12,9 @@
 #include "qcocoaeventdispatcher.h"
 #ifndef QT_NO_OPENGL
 #include "qcocoaglcontext.h"
+#if QT_CONFIG(egl)
+#include "qcocoaeglcontext.h"
+#endif
 #endif
 #include "qcocoahelpers.h"
 #include "qcocoanativeinterface.h"
@@ -27,12 +30,14 @@
 #include <qpa/qwindowsysteminterface.h>
 #include <qpa/qplatformscreen.h>
 #include <QtGui/qaccessible.h>
+#include <QtGui/qcolor.h>
 #include <QtGui/private/qcoregraphics_p.h>
 #include <QtGui/private/qhighdpiscaling_p.h>
 #include <QtGui/private/qmetallayer_p.h>
 
 #include <QDebug>
 
+#include <utility>
 #include <vector>
 
 QT_DECLARE_NAMESPACED_OBJC_INTERFACE(QNSWindowController, NSWindowController
@@ -227,6 +232,7 @@ QCocoaWindow::~QCocoaWindow()
     qCDebug(lcQpaWindow) << "QCocoaWindow::~QCocoaWindow" << window();
 
     QMacAutoReleasePool pool;
+    clearStartupBackground();
 
     if (window()->flags() & Qt::ExpandedClientAreaHint) {
         // We expanded the client area during initialization, so we need
@@ -264,6 +270,9 @@ QCocoaWindow::~QCocoaWindow()
             vulcanInstance->destroySurface(m_vulkanSurface);
     }
 #endif
+#if QT_CONFIG(opengl) && QT_CONFIG(egl)
+    m_eglSurface.reset();
+#endif
 
     // Must send notification before calling release, as doing it from
     // [QNSView dealloc] would mean that any weak references to the view
@@ -283,6 +292,14 @@ QCocoaWindow::~QCocoaWindow()
 QSurfaceFormat QCocoaWindow::format() const
 {
     auto format = window()->requestedFormat();
+#if QT_CONFIG(opengl) && QT_CONFIG(egl)
+    const auto *integration = QCocoaIntegration::instance();
+    if (window()->surfaceType() == QSurface::OpenGLSurface
+        && integration && integration->usesAngle()) {
+        format.setRenderableType(QSurfaceFormat::OpenGLES);
+        format.setProfile(QSurfaceFormat::NoProfile);
+    }
+#endif
     if (auto *view = qnsview_cast(m_view); view.colorSpace) {
         auto colorSpace = QColorSpace::fromIccProfile(QByteArray::fromNSData(view.colorSpace.ICCProfileData));
         if (!colorSpace.isValid()) {
@@ -542,6 +559,19 @@ void QCocoaWindow::setVisible(bool visible)
 
         }
 
+        const bool firstShow = std::exchange(m_firstShow, false);
+        if (firstShow && isContentView() && isOpaque() && !isExposed()) {
+            const QColor color = opaqueStartupColor();
+            if (color.isValid() && contentLayer()) {
+                NSColor *background = [NSColor colorWithSRGBRed:color.redF()
+                                                          green:color.greenF()
+                                                           blue:color.blueF() alpha:1];
+                m_startupBackground = QCFType<CGColorRef>::constructFromGet(background.CGColor);
+                m_startupDisplay = StartupDisplay::FirstCommit;
+                updateStartupBackgroundLayer(contentLayer());
+            }
+        }
+
         // Make the NSView visible first, before showing the NSWindow (in case of top level windows)
         m_view.hidden = NO;
 
@@ -628,6 +658,9 @@ void QCocoaWindow::setVisible(bool visible)
 
         m_view.hidden = YES;
 
+        m_startupDisplay = StartupDisplay::Normal;
+        clearStartupBackground();
+
         if (parentCocoaWindow && window()->type() == Qt::Popup) {
             NSWindow *nativeParentWindow = parentCocoaWindow->nativeWindow();
             if (m_resizableTransientParent
@@ -636,6 +669,48 @@ void QCocoaWindow::setVisible(bool visible)
                 nativeParentWindow.styleMask |= NSWindowStyleMaskResizable;
         }
     }
+}
+
+void QCocoaWindow::updateStartupBackgroundLayer(CALayer *layer)
+{
+    CALayer *oldLayer = m_startupLayer;
+    if (oldLayer == layer || !m_startupBackground)
+        return;
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    oldLayer.backgroundColor = m_originalStartupBackground;
+    m_startupLayer = layer;
+    m_originalStartupBackground = QCFType<CGColorRef>::constructFromGet(layer.backgroundColor);
+    // Keep the color beneath the rendering output. The first opaque frame
+    // covers it when the compositor actually presents, without an erase.
+    layer.backgroundColor = m_startupBackground;
+    [CATransaction commit];
+}
+
+void QCocoaWindow::clearStartupBackground()
+{
+    updateStartupBackgroundLayer(nil);
+    m_startupBackground = {};
+    m_originalStartupBackground = {};
+}
+
+bool QCocoaWindow::deferStartupExpose()
+{
+    if (m_startupDisplay == StartupDisplay::Normal)
+        return false;
+    if (m_startupDisplay == StartupDisplay::FirstCommit) {
+        m_startupDisplay = StartupDisplay::ExposeQueued;
+        // Return from displayLayer so AppKit can commit the color without
+        // waiting for Qt Quick to initialize its renderer in an expose event.
+        QMetaObject::invokeMethod(this, [this] {
+            if (m_startupDisplay != StartupDisplay::ExposeQueued)
+                return;
+            m_startupDisplay = StartupDisplay::Normal;
+            [m_view setNeedsDisplay:YES];
+        }, Qt::QueuedConnection);
+    }
+    return true;
 }
 
 NSInteger QCocoaWindow::windowLevel(Qt::WindowFlags flags)
@@ -1318,6 +1393,8 @@ void QCocoaWindow::setOpacity(qreal level)
     if (!isContentView())
         return;
 
+    if (level != 1)
+        clearStartupBackground();
     m_view.window.alphaValue = level;
 }
 
@@ -1326,6 +1403,7 @@ void QCocoaWindow::setMask(const QRegion &region)
     qCDebug(lcQpaWindow) << "QCocoaWindow::setMask" << window() << region;
 
     if (!region.isEmpty()) {
+        clearStartupBackground();
         QCFType<CGMutablePathRef> maskPath = CGPathCreateMutable();
         for (const QRect &r : region)
             CGPathAddRect(maskPath, nullptr, r.toCGRect());

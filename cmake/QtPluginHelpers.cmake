@@ -166,6 +166,7 @@ function(qt_internal_add_plugin target)
     endif()
 
     qt_set_common_target_properties("${target}")
+    qt_internal_enable_clang_release_lto("${target}")
     qt_internal_add_target_aliases("${target}")
 
     qt_internal_default_warnings_are_errors("${target}")

@@ -28,6 +28,7 @@ void qt_registerFont(const QString &familyname, const QString &stylename,
                      const QSupportedWritingSystems &writingSystems, void *hanlde);
 
 void qt_registerFontFamily(const QString &familyName);
+QString qt_registerFontFamily(const QString &familyName, const QString &foundryName);
 void qt_registerAliasToFontFamily(const QString &familyName, const QString &alias);
 bool qt_isFontFamilyPopulated(const QString &familyName);
 
@@ -76,6 +77,18 @@ void QPlatformFontDatabase::registerFont(const QString &familyname, const QStrin
 void QPlatformFontDatabase::registerFontFamily(const QString &familyName)
 {
     qt_registerFontFamily(familyName);
+}
+
+/*!
+    Registers a lazily populated font family and one of its foundries, so
+    QFontDatabase::families() can list the foundry without populating the
+    family. Returns the foundry name to use in registerFont(), which can differ
+    from \a foundryName if an unspecified foundry was resolved to an existing one.
+*/
+QString QPlatformFontDatabase::registerFontFamily(const QString &familyName,
+                                                 const QString &foundryName)
+{
+    return qt_registerFontFamily(familyName, foundryName);
 }
 
 class QWritingSystemsPrivate

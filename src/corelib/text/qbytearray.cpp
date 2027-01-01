@@ -27,7 +27,9 @@
 #include <zconf.h>
 #include <zlib.h>
 #include <qxpfunctional.h>
-#endif
+#include <zstd.h>
+#include <LzmaLib.h>
+#endif // QT_NO_COMPRESS
 #include <ctype.h>
 #include <limits.h>
 #include <string.h>
@@ -478,19 +480,19 @@ quint16 qChecksum(QByteArrayView data, Qt::ChecksumType standard)
 
     \relates QByteArray
 
-    Compresses the \a data byte array and returns the compressed data
-    in a new byte array.
+    Compresses the \a data byte array as a Zstandard frame and returns
+    the compressed data in a new byte array.
 
-    The \a compressionLevel parameter specifies how much compression
-    should be used. Valid values are between 0 and 9, with 9
-    corresponding to the greatest compression (i.e. smaller compressed
-    data) at the cost of using a slower algorithm. Smaller values (8,
-    7, ..., 1) provide successively less compression at slightly
-    faster speeds. The value 0 corresponds to no compression at all.
-    The default value is -1, which specifies zlib's default
-    compression.
+    The \a compressionLevel can be 0 through 22. Higher levels typically
+    compress more at the cost of time and memory. The value 0 uses
+    Zstandard's default level. The default argument of -1 and other
+    out-of-range values use level 14.
 
-    \sa qUncompress(const QByteArray &data)
+    To select a different algorithm, use the overload that takes a
+    QCompressionAlgorithm. To compress data incrementally from one QIODevice
+    to another, use qCompressStream().
+
+    \sa qUncompress(const QByteArray &data), qCompressStream()
 */
 
 /*!
@@ -501,6 +503,32 @@ quint16 qChecksum(QByteArrayView data, Qt::ChecksumType standard)
 
     Compresses the first \a nbytes of \a data at compression level
     \a compressionLevel and returns the compressed data in a new byte array.
+*/
+
+/*!
+    \fn QByteArray qCompress(const QByteArray &data, QCompressionAlgorithm algorithm, int compressionLevel)
+    \relates QByteArray
+    \since 6.14
+
+    Compresses \a data using \a algorithm and returns the result in a new
+    byte array. Zstandard behaves like qCompress(data, compressionLevel).
+    LZMA produces a standalone \c{.lzma} stream; LZMA2 produces a standard
+    \c{.xz} stream with a CRC64 integrity check.
+
+    For LZMA and LZMA2, \a compressionLevel can be 0 through 9, or -1 to
+    use level 5. Returns a null QByteArray on failure.
+
+    \sa qUncompress(const QByteArray &data, QCompressionAlgorithm algorithm), qCompressStream()
+*/
+
+/*!
+    \fn QByteArray qCompress(const uchar *data, qsizetype nbytes, QCompressionAlgorithm algorithm, int compressionLevel)
+    \relates QByteArray
+    \since 6.14
+    \overload
+
+    Compresses the first \a nbytes of \a data using \a algorithm at
+    \a compressionLevel.
 */
 
 #ifndef QT_NO_COMPRESS
@@ -642,7 +670,7 @@ static QByteArray xxflate(ZLibOp op, QArrayDataPointer<char> out, QByteArrayView
     }
 }
 
-QByteArray qCompress(const uchar* data, qsizetype nbytes, int compressionLevel)
+Q_CORE_EXPORT QByteArray qCompressZlib(const uchar* data, qsizetype nbytes, int compressionLevel)
 {
     constexpr qsizetype HeaderSize = sizeof(CompressSizeHint_t);
     if (nbytes == 0) {
@@ -692,49 +720,144 @@ QByteArray qCompress(const uchar* data, qsizetype nbytes, int compressionLevel)
                    },
                    [] (z_stream *zs) { deflateEnd(zs); });
 }
-#endif
+
+Q_CORE_EXPORT QByteArray qCompressZstd(const uchar* data, qsizetype nbytes, int compressionLevel)
+{
+    if (nbytes == 0)
+        return {};
+    if (!data) {
+        qWarning() << "qCompress: data is null.";
+        return {};
+    }
+    if (nbytes < 0) {
+        qWarning() << "qCompress: input length is negative.";
+        return {};
+    }
+    if (nbytes > ZSTD_MAX_INPUT_SIZE) {
+        qWarning() << "qCompress: input length is too large.";
+        return {};
+    }
+    if (compressionLevel < -1 || compressionLevel > ZSTD_maxCLevel())
+        compressionLevel = -1;
+    if (compressionLevel < 0)
+        compressionLevel = 14; // Taken from rcc.cpp
+    std::size_t compressSize = ZSTD_COMPRESSBOUND(nbytes);
+    QByteArray compressed(static_cast<qsizetype>(compressSize), Qt::Uninitialized);
+    compressSize = ZSTD_compress(compressed.data(), compressSize, data, static_cast<std::size_t>(nbytes), compressionLevel);
+    if (ZSTD_isError(compressSize)) {
+        qWarning() << "qCompress: zstd compression failed:" << ZSTD_getErrorName(compressSize);
+        return {};
+    }
+    compressed.truncate(static_cast<qsizetype>(compressSize));
+    return compressed;
+}
+
+Q_CORE_EXPORT QByteArray qCompressLzma(const uchar* data, qsizetype nbytes, int compressionLevel)
+{
+    if (nbytes == 0)
+        return {};
+    if (!data) {
+        qWarning() << "qCompress: data is null.";
+        return {};
+    }
+    if (nbytes < 0) {
+        qWarning() << "qCompress: input length is negative.";
+        return {};
+    }
+    if (nbytes > std::numeric_limits<quint32>::max()) {
+        qWarning() << "qCompress: input length is too large.";
+        return {};
+    }
+    if (compressionLevel < -1 || compressionLevel > 9)
+        compressionLevel = -1;
+    if (compressionLevel < 0)
+        compressionLevel = 5;
+    uchar props[LZMA_PROPS_SIZE]{};
+    std::size_t propsSize = LZMA_PROPS_SIZE;
+    // Sadly we have no way to guess or calculate the possible compressed size in a reliable way.
+    auto compressSize = static_cast<std::size_t>(nbytes * 2);
+    QByteArray compressed(static_cast<qsizetype>(compressSize), Qt::Uninitialized);
+    const int result = LzmaCompress(reinterpret_cast<uchar*>(compressed.data()), &compressSize, data,
+                                    static_cast<std::size_t>(nbytes), props, &propsSize, compressionLevel,
+                                    0, -1, -1, -1, -1, -1);
+    if (result != SZ_OK) {
+        qWarning() << "qCompress: lzma compression failed.";
+        return {};
+    }
+    Q_ASSERT(propsSize == LZMA_PROPS_SIZE);
+    constexpr const qsizetype dataSizeByteSize = sizeof(quint64);
+    uchar dataSizeBytes[dataSizeByteSize]{};
+    qToLittleEndian(static_cast<quint64>(nbytes), &dataSizeBytes);
+    compressed.prepend(reinterpret_cast<const char*>(&dataSizeBytes), dataSizeByteSize);
+    compressed.prepend(reinterpret_cast<const char*>(&props), LZMA_PROPS_SIZE);
+    constexpr const qsizetype kHeaderSize = LZMA_PROPS_SIZE + dataSizeByteSize;
+    static_assert(kHeaderSize == 13, "LZMA header size must always be exactly 13!");
+    compressed.truncate(static_cast<qsizetype>(compressSize) + kHeaderSize);
+    return compressed;
+}
+
+QByteArray qCompress(const uchar* data, qsizetype nbytes, int compressionLevel)
+{
+    // qCompress() is meant to be used in cases where the data is small but compression
+    // happens quite frequently, so zstd is the most suitable algorithm.
+    return qCompressZstd(data, nbytes, compressionLevel);
+}
+#endif // QT_NO_COMPRESS
 
 /*!
     \fn QByteArray qUncompress(const QByteArray &data)
 
     \relates QByteArray
 
-    Uncompresses the \a data byte array and returns a new byte array
-    with the uncompressed data.
+    Uncompresses the Zstandard frame in \a data and returns a new byte
+    array with the uncompressed data. The frame must declare its
+    uncompressed size, as frames produced by qCompress() do. Returns an
+    empty QByteArray for invalid input.
 
-    Returns an empty QByteArray if the input data was corrupt.
+    To read LZMA-Alone or XZ data, select the format with the overload
+    that takes a QCompressionAlgorithm. Use qUncompressStream() to decode
+    incrementally or to read Zstandard frames without a declared content size.
 
-    This function will uncompress data compressed with qCompress()
-    from this and any earlier Qt version, back to Qt 3.1 when this
-    feature was added.
-
-    \b{Note:} If you want to use this function to uncompress external
-    data that was compressed using zlib, you first need to prepend a four
-    byte header to the byte array containing the data. The header must
-    contain the expected length (in bytes) of the uncompressed data,
-    expressed as an unsigned, big-endian, 32-bit integer. This number is
-    just a hint for the initial size of the output buffer size,
-    though. If the indicated size is too small to hold the result, the
-    output buffer size will still be increased until either the output
-    fits or the system runs out of memory. So, despite the 32-bit
-    header, this function, on 64-bit platforms, can produce more than
-    4GiB of output.
-
-    \note In Qt versions prior to Qt 6.5, more than 2GiB of data
-    worked unreliably; in Qt versions prior to Qt 6.0, not at all.
-
-    \sa qCompress()
+    \sa qCompress(), qUncompressStream()
 */
 
-#ifndef QT_NO_COMPRESS
-/*! \relates QByteArray
+/*!
+    \fn QByteArray qUncompress(const uchar *data, qsizetype nbytes)
+    \relates QByteArray
 
     \overload
 
-    Uncompresses the first \a nbytes of \a data and returns a new byte
-    array with the uncompressed data.
+    Uncompresses the Zstandard frame in the first \a nbytes of \a data
+    and returns its contents in a new byte array.
 */
-QByteArray qUncompress(const uchar* data, qsizetype nbytes)
+
+/*!
+    \fn QByteArray qUncompress(const QByteArray &data, QCompressionAlgorithm algorithm)
+    \relates QByteArray
+    \since 6.14
+
+    Uncompresses \a data using \a algorithm. The format is not detected
+    automatically. Zstandard behaves like qUncompress(data). LZMA accepts
+    a standalone \c{.lzma} stream and LZMA2 accepts standard \c{.xz} streams.
+    Their decoding limits are the same as for qUncompressStream().
+
+    Returns a null QByteArray on failure. The decoded data must fit in
+    memory; use qUncompressStream() for incremental decoding.
+
+    \sa qCompress(const QByteArray &data, QCompressionAlgorithm algorithm, int compressionLevel), qUncompressStream()
+*/
+
+/*!
+    \fn QByteArray qUncompress(const uchar *data, qsizetype nbytes, QCompressionAlgorithm algorithm)
+    \relates QByteArray
+    \since 6.14
+    \overload
+
+    Uncompresses the first \a nbytes of \a data using \a algorithm.
+*/
+
+#ifndef QT_NO_COMPRESS
+Q_CORE_EXPORT QByteArray qUncompressZlib(const uchar* data, qsizetype nbytes)
 {
     if (!data)
         return dataIsNull(ZLibOp::Decompression);
@@ -784,7 +907,78 @@ QByteArray qUncompress(const uchar* data, qsizetype nbytes)
                    [] (z_stream *zs, size_t) { return inflate(zs, Z_NO_FLUSH); },
                    [] (z_stream *zs) { inflateEnd(zs); });
 }
-#endif
+
+Q_CORE_EXPORT QByteArray qUncompressZstd(const uchar* data, qsizetype nbytes)
+{
+    if (nbytes == 0)
+        return {};
+    if (!data) {
+        qWarning() << "qUncompress: data is null.";
+        return {};
+    }
+    if (nbytes < 0) {
+        qWarning() << "qUncompress: input length is negative.";
+        return {};
+    }
+    if (nbytes > ZSTD_MAX_INPUT_SIZE) {
+        qWarning() << "qUncompress: input length is too large.";
+        return {};
+    }
+    std::size_t decompressSize{ ZSTD_getFrameContentSize(data, nbytes) };
+    if (decompressSize == ZSTD_CONTENTSIZE_UNKNOWN || decompressSize == ZSTD_CONTENTSIZE_ERROR) {
+        qWarning() << "qUncompress: failed to extract content size.";
+        return {};
+    }
+    QByteArray uncompressed(static_cast<qsizetype>(decompressSize), Qt::Uninitialized);
+    decompressSize = ZSTD_decompress(uncompressed.data(), decompressSize, data, static_cast<std::size_t>(nbytes));
+    if (ZSTD_isError(decompressSize)) {
+        qWarning() << "qUncompress: zstd decompression failed:" << ZSTD_getErrorName(decompressSize);
+        return {};
+    }
+    uncompressed.truncate(static_cast<qsizetype>(decompressSize));
+    return uncompressed;
+}
+
+Q_CORE_EXPORT QByteArray qUncompressLzma(const uchar* data, qsizetype nbytes)
+{
+    if (nbytes == 0)
+        return {};
+    if (!data) {
+        qWarning() << "qUncompress: data is null.";
+        return {};
+    }
+    if (nbytes < 0) {
+        qWarning() << "qUncompress: input length is negative.";
+        return {};
+    }
+    if (nbytes > std::numeric_limits<quint32>::max()) {
+        qWarning() << "qUncompress: input length is too large.";
+        return {};
+    }
+    constexpr const qsizetype kHeaderSize = LZMA_PROPS_SIZE + sizeof(quint64);
+    static_assert(kHeaderSize == 13, "LZMA header size must always be exactly 13!");
+    if (nbytes < kHeaderSize) {
+        qWarning() << "qUncompress: input length is invalid.";
+        return {};
+    }
+    auto lzmaDataSize = static_cast<std::size_t>(nbytes - kHeaderSize);
+    auto decompressSize = static_cast<std::size_t>(qFromLittleEndian<quint64>(data + LZMA_PROPS_SIZE));
+    QByteArray uncompressed(static_cast<qsizetype>(decompressSize), Qt::Uninitialized);
+    const int result = LzmaUncompress(reinterpret_cast<uchar*>(uncompressed.data()), &decompressSize, data + kHeaderSize, &lzmaDataSize, data, LZMA_PROPS_SIZE);
+    if (result != SZ_OK) {
+        qWarning() << "qUncompress: lzma decompression failed.";
+        return {};
+    }
+    uncompressed.truncate(static_cast<qsizetype>(decompressSize));
+    return uncompressed;
+}
+
+QByteArray qUncompress(const uchar* data, qsizetype nbytes)
+{
+    // Our qCompress() produces zstd data, so we must use zstd to decompress.
+    return qUncompressZstd(data, nbytes);
+}
+#endif // QT_NO_COMPRESS
 
 /*!
     \class QByteArray

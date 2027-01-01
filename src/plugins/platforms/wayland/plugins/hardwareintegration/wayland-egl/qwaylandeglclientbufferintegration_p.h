@@ -7,6 +7,7 @@
 #include <QtWaylandClient/private/qwaylandclientbufferintegration_p.h>
 
 #include "qwaylandeglinclude_p.h"
+#include <QtGui/private/qeglapi_p.h>
 
 QT_BEGIN_NAMESPACE
 
@@ -36,6 +37,7 @@ public:
     void *nativeResourceForContext(NativeResource resource, QPlatformOpenGLContext *context) override;
 
     EGLDisplay eglDisplay() const;
+    const QEglApi &egl() const { return *m_egl; }
 
     QSurfaceFormat adjustedFormat(const QSurfaceFormat &format) const;
 
@@ -44,6 +46,7 @@ private:
 
     QWaylandDisplay *m_display = nullptr;
 
+    const QEglApi *m_egl = &QEglApi::system();
     EGLDisplay m_eglDisplay = EGL_NO_DISPLAY;
     bool m_supportsThreading = false;
     bool m_hasRgb888WindowConfig = false;

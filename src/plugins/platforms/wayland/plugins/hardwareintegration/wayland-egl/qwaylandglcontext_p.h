@@ -23,7 +23,8 @@ class Q_WAYLANDCLIENT_EXPORT QWaylandGLContext : public QEGLPlatformContext
 {
 public:
     QWaylandGLContext();
-    QWaylandGLContext(EGLDisplay eglDisplay, const QSurfaceFormat &format, QPlatformOpenGLContext *share);
+    QWaylandGLContext(EGLDisplay eglDisplay, const QSurfaceFormat &format,
+                      QPlatformOpenGLContext *share, const QEglApi &egl);
     ~QWaylandGLContext();
 
     void swapBuffers(QPlatformSurface *surface) override;
@@ -51,6 +52,7 @@ private:
     QWaylandEglWindow *m_currentWindow = nullptr;
     QMetaObject::Connection m_reconnectionWatcher;
     bool m_doneCurrentWorkAround = false;
+    void (QOPENGLF_APIENTRYP m_glFlush)() = nullptr;
 };
 
 }

@@ -8,6 +8,7 @@
 
 #include <private/qguiapplication_p.h>
 #include <qpa/qwindowsysteminterface.h>
+#include <QtGui/qcolor.h>
 #include <QtGui/qwindow.h>
 #include <QtGui/qscreen.h>
 #include <private/qhighdpiscaling_p.h>
@@ -33,6 +34,39 @@ QPlatformWindow::QPlatformWindow(QWindow *window)
 */
 QPlatformWindow::~QPlatformWindow()
 {
+}
+
+QColor QPlatformWindow::opaqueStartupColor() const
+{
+    const QWindow *w = window();
+    if (w->surfaceType() == QSurface::RasterSurface || !w->isTopLevel()
+        || w->type() != Qt::Window || w->transientParent()
+        || w->windowStates().testFlag(Qt::WindowMinimized)
+        || w->opacity() != 1 || w->format().hasAlpha()) {
+        return {};
+    }
+
+    // QWindow has no clear color. Read the existing Qt Quick property without
+    // introducing a dependency from Qt Gui to Qt Quick.
+#ifdef QT_NAMESPACE
+    constexpr auto quickWindowClass = QT_STRINGIFY(QT_NAMESPACE::QQuickWindow);
+#else
+    constexpr auto quickWindowClass = "QQuickWindow";
+#endif
+    if (!w->inherits(quickWindowClass))
+        return {};
+
+    const QColor color = w->property("color").value<QColor>();
+    if (!color.isValid() || color.alphaF() != 1)
+        return {};
+
+    // The placeholder is not an HDR drawable. Do not clip extended RGB values.
+    if (color.spec() == QColor::ExtendedRgb) {
+        const auto inSdrRange = [](float c) { return c >= 0 && c <= 1; };
+        if (!inSdrRange(color.redF()) || !inSdrRange(color.greenF()) || !inSdrRange(color.blueF()))
+            return {};
+    }
+    return color.toRgb();
 }
 
 /*!

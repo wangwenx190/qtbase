@@ -5,6 +5,7 @@
 ## tracegen Tool:
 #####################################################################
 
+#[=[
 qt_get_tool_target_name(target_name tracegen)
 qt_internal_add_tool(${target_name}
     CORE_LIBRARY Bootstrap
@@ -24,3 +25,4 @@ qt_internal_add_tool(${target_name}
     NO_UNITY_BUILD
 )
 qt_internal_return_unless_building_tools()
+]=]

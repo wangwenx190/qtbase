@@ -16,6 +16,12 @@
 #include <QEvent>
 #include <QStyleHints>
 
+#if defined(Q_OS_MACOS)
+#  include <QtGui/qoffscreensurface.h>
+#  include <rhi/qrhi.h>
+#  include <rhi/qrhi_platform.h>
+#endif
+
 #if defined(Q_OS_QNX)
 #include <QOpenGLContext>
 #elif defined(Q_OS_WIN)
@@ -34,6 +40,24 @@ static bool isPlatformEglFS()
     static const bool isEglFS = !QGuiApplication::platformName().compare(QLatin1String("eglfs"), Qt::CaseInsensitive);
     return isEglFS;
 }
+
+QT_BEGIN_NAMESPACE
+// Stand-in for the Qt Quick meta-object contract, without linking Qt Quick.
+class QQuickWindow : public QWindow
+{
+    Q_OBJECT
+    Q_PROPERTY(QColor color MEMBER color)
+public:
+    QColor color = Qt::blue;
+};
+QT_END_NAMESPACE
+
+class StartupColorPlatformWindow : public QPlatformWindow
+{
+public:
+    using QPlatformWindow::QPlatformWindow;
+    using QPlatformWindow::opaqueStartupColor;
+};
 
 class tst_QWindow: public QObject
 {
@@ -132,6 +156,15 @@ private slots:
 
     void expandedClientAreaSize_data();
     void expandedClientAreaSize();
+    void startupColor();
+#if defined(Q_OS_MACOS)
+    void startupBackgroundHandoff_data();
+    void startupBackgroundHandoff();
+#endif
+#if defined(Q_OS_WIN)
+    void startupBackgroundKeepsRedirection_data();
+    void startupBackgroundKeepsRedirection();
+#endif
 
 private:
     QPoint m_availableTopLeft;
@@ -139,6 +172,184 @@ private:
     QPointingDevice *touchDevice = nullptr;
     QPointingDevice *touchDeviceWithMouseEmulation = nullptr;
 };
+
+void tst_QWindow::startupColor()
+{
+    QWindow plain;
+    plain.setProperty("color", QColor(Qt::blue));
+    QVERIFY(!StartupColorPlatformWindow(&plain).opaqueStartupColor().isValid());
+
+    QQuickWindow quick;
+    StartupColorPlatformWindow platformWindow(&quick);
+    QVERIFY(!platformWindow.opaqueStartupColor().isValid());
+    quick.setSurfaceType(QSurface::OpenGLSurface);
+    QCOMPARE(platformWindow.opaqueStartupColor(), QColor(Qt::blue));
+
+    quick.color = QColor(1, 2, 3, 127);
+    QVERIFY(!platformWindow.opaqueStartupColor().isValid());
+    quick.color = QColor::fromRgbF(1.5, 0, 0, 1);
+    QVERIFY(!platformWindow.opaqueStartupColor().isValid());
+    quick.color = Qt::blue;
+
+    quick.setOpacity(0.5);
+    QVERIFY(!platformWindow.opaqueStartupColor().isValid());
+    quick.setOpacity(1);
+    quick.setTransientParent(&plain);
+    QVERIFY(!platformWindow.opaqueStartupColor().isValid());
+    quick.setTransientParent(nullptr);
+
+    auto format = quick.requestedFormat();
+    format.setAlphaBufferSize(8);
+    quick.setFormat(format);
+    QVERIFY(!platformWindow.opaqueStartupColor().isValid());
+}
+
+#if defined(Q_OS_MACOS)
+QColor nativeStartupBackground(QWindow &window);
+bool nativeStartupHasMetalDevice(QWindow &window);
+QColor nativeStartupPresentedColor(QWindow &window);
+quintptr nativeStartupWindowId(QWindow &window);
+
+void tst_QWindow::startupBackgroundHandoff_data()
+{
+    QTest::addColumn<QSurface::SurfaceType>("surfaceType");
+#if QT_CONFIG(metal)
+    QTest::newRow("metal") << QSurface::MetalSurface;
+#endif
+#if QT_CONFIG(opengl)
+    QTest::newRow("opengl") << QSurface::OpenGLSurface;
+#endif
+}
+
+void tst_QWindow::startupBackgroundHandoff()
+{
+    QFETCH(QSurface::SurfaceType, surfaceType);
+    if (QGuiApplication::platformName() != "cocoa")
+        QSKIP("Requires Cocoa");
+
+    QQuickWindow window;
+    window.setSurfaceType(surfaceType);
+    window.resize(320, 240);
+    window.create();
+    const QColor originalBackground = nativeStartupBackground(window);
+    window.show();
+    const auto nativeWindow = nativeStartupWindowId(window);
+    QVERIFY(nativeWindow);
+    QCOMPARE(nativeStartupBackground(window).rgba(), window.color.rgba());
+
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    QCOMPARE(nativeStartupBackground(window).rgba(), window.color.rgba());
+    if (surfaceType == QSurface::MetalSurface)
+        QVERIFY(!nativeStartupHasMetalDevice(window));
+
+    const auto isNear = [](const QColor &sample, const QColor &expected) {
+        return sample.isValid() && qAbs(sample.red() - expected.red()) < 24
+                && qAbs(sample.green() - expected.green()) < 24
+                && qAbs(sample.blue() - expected.blue()) < 24;
+    };
+    QColor sampled;
+    const bool canCapture = QTest::qWaitFor([&] {
+        sampled = nativeStartupPresentedColor(window);
+        return sampled.isValid();
+    }, std::chrono::seconds(1));
+    if (canCapture) {
+        const bool backgroundPresented = QTest::qWaitFor([&] {
+            sampled = nativeStartupPresentedColor(window);
+            return isNear(sampled, window.color);
+        }, std::chrono::seconds(2));
+        QVERIFY2(backgroundPresented, qPrintable(sampled.name(QColor::HexArgb)));
+    } else {
+        qInfo("Window capture unavailable; checking native background and frame submission only.");
+    }
+
+#if QT_CONFIG(opengl)
+    std::unique_ptr<QOffscreenSurface> fallbackSurface;
+#endif
+    std::unique_ptr<QRhi> rhi;
+#if QT_CONFIG(opengl)
+    if (surfaceType == QSurface::OpenGLSurface) {
+        QRhiGles2InitParams params;
+        fallbackSurface.reset(QRhiGles2InitParams::newFallbackSurface());
+        params.fallbackSurface = fallbackSurface.get();
+        rhi.reset(QRhi::create(QRhi::OpenGLES2, &params));
+    }
+#endif
+#if QT_CONFIG(metal)
+    QRhiMetalInitParams params;
+    if (surfaceType == QSurface::MetalSurface)
+        rhi.reset(QRhi::create(QRhi::Metal, &params));
+#endif
+    if (!rhi)
+        QSKIP("No QRhi device for this surface");
+    std::unique_ptr<QRhiSwapChain> swapChain(rhi->newSwapChain());
+    swapChain->setWindow(&window);
+    std::unique_ptr<QRhiRenderPassDescriptor> renderPass(swapChain->newCompatibleRenderPassDescriptor());
+    swapChain->setRenderPassDescriptor(renderPass.get());
+    QVERIFY(swapChain->createOrResize());
+    const auto submit = [&](QRhi::EndFrameFlags flags) {
+        if (rhi->beginFrame(swapChain.get()) != QRhi::FrameOpSuccess)
+            return false;
+        auto *cb = swapChain->currentFrameCommandBuffer();
+        cb->beginPass(swapChain->currentFrameRenderTarget(), Qt::green, { 1.0f, 0 });
+        cb->endPass();
+        return rhi->endFrame(swapChain.get(), flags) == QRhi::FrameOpSuccess;
+    };
+
+    QVERIFY(QTest::qWaitFor([&] { return submit(QRhi::SkipPresent); }));
+    if (canCapture)
+        QVERIFY(isNear(nativeStartupPresentedColor(window), window.color));
+
+    bool submitted = false;
+    QVERIFY(QTest::qWaitFor([&] {
+        if (submitted && (!canCapture || isNear(nativeStartupPresentedColor(window), Qt::green)))
+            return true;
+        submitted |= submit({});
+        return false;
+    }));
+    QCOMPARE(nativeStartupWindowId(window), nativeWindow);
+    swapChain.reset();
+    window.hide();
+    QCOMPARE(nativeStartupBackground(window), originalBackground);
+}
+#endif
+
+#if defined(Q_OS_WIN)
+void tst_QWindow::startupBackgroundKeepsRedirection_data()
+{
+    QTest::addColumn<QSurface::SurfaceType>("surfaceType");
+    QTest::newRow("d3d") << QSurface::Direct3DSurface;
+    QTest::newRow("opengl") << QSurface::OpenGLSurface;
+    QTest::newRow("vulkan") << QSurface::VulkanSurface;
+}
+
+void tst_QWindow::startupBackgroundKeepsRedirection()
+{
+    QFETCH(QSurface::SurfaceType, surfaceType);
+    if (QGuiApplication::platformName() != "windows")
+        QSKIP("Requires the Windows QPA plugin");
+
+    const char name[] = "QT_QPA_DISABLE_REDIRECTION_SURFACE";
+    const auto oldValue = qgetenv(name);
+    const auto restoreEnv = qScopeGuard([&] {
+        if (oldValue.isNull())
+            qunsetenv(name);
+        else
+            qputenv(name, oldValue);
+    });
+    qputenv(name, "1");
+
+    QQuickWindow window;
+    window.setSurfaceType(surfaceType);
+    window.resize(320, 240);
+    const auto hwnd = reinterpret_cast<HWND>(window.winId());
+    QVERIFY(hwnd);
+    QVERIFY(!(GetWindowLongPtr(hwnd, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP));
+    window.show();
+    QVERIFY(!window.isExposed()); // First rendering expose is deferred.
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    QCOMPARE(window.winId(), reinterpret_cast<WId>(hwnd));
+}
+#endif
 
 static bool isPlatformWayland()
 {

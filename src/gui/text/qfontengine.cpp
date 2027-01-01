@@ -2026,6 +2026,9 @@ QFontEngineMulti::~QFontEngineMulti()
 }
 
 QStringList qt_fallbacksForFamily(const QString &family, QFont::Style style, QFont::StyleHint styleHint, QFontDatabasePrivate::ExtendedScript script);
+QStringList qt_lastResortFontFallbacks(const QString &family, QFont::Style style,
+                                      QFont::StyleHint styleHint,
+                                      QFontDatabasePrivate::ExtendedScript script);
 
 void QFontEngineMulti::ensureFallbackFamiliesQueried()
 {
@@ -2033,9 +2036,15 @@ void QFontEngineMulti::ensureFallbackFamiliesQueried()
     if (styleHint == QFont::AnyStyle && fontDef.fixedPitch)
         styleHint = QFont::TypeWriter;
 
-    setFallbackFamiliesList(qt_fallbacksForFamily(fontDef.family(),
-                                                  QFont::Style(fontDef.style), styleHint,
-                                                  QFontDatabasePrivate::ExtendedScript(m_script)));
+    setFallbackFamiliesList(m_preferredFallbackFamilies
+                            + qt_fallbacksForFamily(fontDef.family(), QFont::Style(fontDef.style),
+                                    styleHint, QFontDatabasePrivate::ExtendedScript(m_script)));
+}
+
+void QFontEngineMulti::setPreferredFallbackFamilies(const QStringList &families)
+{
+    Q_ASSERT(!m_fallbackFamiliesQueried);
+    m_preferredFallbackFamilies = families;
 }
 
 void QFontEngineMulti::setFallbackFamiliesList(const QStringList &fallbackFamilies)
@@ -2055,6 +2064,33 @@ void QFontEngineMulti::setFallbackFamiliesList(const QStringList &fallbackFamili
     }
 
     m_fallbackFamiliesQueried = true;
+}
+
+bool QFontEngineMulti::hasFallbackEngineAt(int at)
+{
+    if (at >= maximumEngineCount())
+        return false;
+    if (at < m_engines.size())
+        return true;
+    if (m_lastResortFallbacksQueried)
+        return false;
+    m_lastResortFallbacksQueried = true;
+
+    QFont::StyleHint styleHint = QFont::StyleHint(fontDef.styleHint);
+    if (styleHint == QFont::AnyStyle && fontDef.fixedPitch)
+        styleHint = QFont::TypeWriter;
+    const auto families = qt_lastResortFontFallbacks(fontDef.family(), QFont::Style(fontDef.style),
+                                                    styleHint,
+                                                    QFontDatabasePrivate::ExtendedScript(m_script));
+    // Append only: positioned glyphs already encode the previous engine indices.
+    for (const QString &family : families) {
+        if (m_fallbackFamilies.size() + 1 >= maximumEngineCount())
+            break;
+        if (!m_fallbackFamilies.contains(family, Qt::CaseInsensitive))
+            m_fallbackFamilies.append(family);
+    }
+    m_engines.resize(m_fallbackFamilies.size() + 1);
+    return at < m_engines.size();
 }
 
 void QFontEngineMulti::ensureEngineAt(int at)
@@ -2092,7 +2128,10 @@ QFontEngine *QFontEngineMulti::loadEngine(int at)
     // info about the actual script of the characters may have been discarded,
     // so we do not check for writing system support, but instead just load
     // the family indiscriminately.
-    if (QFontEngine *engine = QFontDatabasePrivate::findFont(request, QFontDatabasePrivate::Script_Common)) {
+    const auto mode = at <= m_preferredFallbackFamilies.size()
+            ? QFontDatabasePrivate::ExplicitFallbackCandidate : QFontDatabasePrivate::FallbackCandidate;
+    if (QFontEngine *engine = QFontDatabasePrivate::findFont(
+                request, QFontDatabasePrivate::Script_Common, mode)) {
         engine->fontDef.weight = request.weight;
         if (request.style > QFont::StyleNormal)
             engine->fontDef.style = request.style;
@@ -2113,7 +2152,7 @@ glyph_t QFontEngineMulti::glyphIndex(uint ucs4) const
     if (glyph == 0 && !isIgnorableChar(ucs4)) {
         if (!m_fallbackFamiliesQueried)
             const_cast<QFontEngineMulti *>(this)->ensureFallbackFamiliesQueried();
-        for (int x = 1, n = qMin(m_engines.size(), maximumEngineCount()); x < n; ++x) {
+        for (int x = 1; const_cast<QFontEngineMulti *>(this)->hasFallbackEngineAt(x); ++x) {
             QFontEngine *engine = m_engines.at(x);
             if (!engine) {
                 if (!shouldLoadFontEngineForCharacter(x, ucs4))
@@ -2180,7 +2219,7 @@ int QFontEngineMulti::stringToCMap(const QChar *str, int len,
 
         int maxGlyphCount = 0;
         uchar engineIndex = 0;
-        for (int x = 1, n = qMin(m_engines.size(), maximumEngineCount()); x < n; ++x) {
+        for (int x = 1; const_cast<QFontEngineMulti *>(this)->hasFallbackEngineAt(x); ++x) {
             int numGlyphs = len;
             const_cast<QFontEngineMulti *>(this)->ensureEngineAt(x);
             maxGlyphCount = engine(x)->stringToCMap(str, len, &tempLayout, &numGlyphs, flags);
@@ -2256,7 +2295,8 @@ int QFontEngineMulti::stringToCMap(const QChar *str, int len,
 
             if (!m_fallbackFamiliesQueried)
                 const_cast<QFontEngineMulti *>(this)->ensureFallbackFamiliesQueried();
-            for (int x = contextFontMerging ? 0 : 1, n = qMin(m_engines.size(), maximumEngineCount()); x < n; ++x) {
+            for (int x = contextFontMerging ? 0 : 1;
+                 const_cast<QFontEngineMulti *>(this)->hasFallbackEngineAt(x); ++x) {
                 QFontEngine *engine = m_engines.at(x);
                 if (!engine) {
                     if (!shouldLoadFontEngineForCharacter(x, ucs4)) {

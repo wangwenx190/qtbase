@@ -5,6 +5,7 @@
 #include "qxcbeglwindow.h"
 
 #include "qxcbeglintegration.h"
+#include "qxcbconnection.h"
 
 #include <QtGui/private/qeglconvenience_p.h>
 
@@ -24,13 +25,17 @@ QXcbEglWindow::QXcbEglWindow(QWindow *window, QXcbEglIntegration *glIntegration)
 
 QXcbEglWindow::~QXcbEglWindow()
 {
-    eglDestroySurface(m_glIntegration->eglDisplay(), m_surface);
+    if (m_surface != EGL_NO_SURFACE)
+        m_glIntegration->egl().eglDestroySurface(m_glIntegration->eglDisplay(), m_surface);
 }
 
 void QXcbEglWindow::resolveFormat(const QSurfaceFormat &format)
 {
-    m_config = q_configFromGLFormat(m_glIntegration->eglDisplay(), format);
-    m_format = q_glFormatFromConfig(m_glIntegration->eglDisplay(), m_config, format);
+    const auto &egl = m_glIntegration->egl();
+    const auto requestedFormat = q_linuxEglFormat(format, egl);
+    m_config = q_configFromGLFormat(m_glIntegration->eglDisplay(), requestedFormat, false,
+                                   EGL_WINDOW_BIT, egl);
+    m_format = q_glFormatFromConfig(m_glIntegration->eglDisplay(), m_config, requestedFormat, egl);
 }
 
 const xcb_visualtype_t *QXcbEglWindow::createVisual()
@@ -45,21 +50,38 @@ const xcb_visualtype_t *QXcbEglWindow::createVisual()
 
 void QXcbEglWindow::create()
 {
+    const auto &egl = m_glIntegration->egl();
+    const auto display = m_glIntegration->eglDisplay();
+    if (m_surface != EGL_NO_SURFACE) {
+        egl.eglDestroySurface(display, m_surface);
+        m_surface = EGL_NO_SURFACE;
+    }
     QXcbWindow::create();
+    if (!m_window || !m_config)
+        return;
+
+    if (egl.isAngle) {
+        // EGL_KHR_platform_x11 takes a pointer to an Xlib Window (XID),
+        // unlike EGL_EXT_platform_xcb, which takes a pointer to xcb_window_t.
+        quintptr x11Window = m_window;
+        m_surface = egl.createAngleWindowSurface(display, m_config, &x11Window, nullptr);
+        if (m_surface == EGL_NO_SURFACE)
+            qCWarning(lcQpaGl, "Failed to create ANGLE X11 window surface (EGL error 0x%x)",
+                      egl.eglGetError());
+        return;
+    }
 
     // this is always true without egl_x11
     if (m_glIntegration->usingPlatformDisplay()) {
-        auto createPlatformWindowSurface = reinterpret_cast<PFNEGLCREATEPLATFORMWINDOWSURFACEEXTPROC>(
-            eglGetProcAddress("eglCreatePlatformWindowSurfaceEXT"));
-        m_surface = createPlatformWindowSurface(m_glIntegration->eglDisplay(),
-                                                m_config,
-                                                reinterpret_cast<void *>(&m_window),
-                                                nullptr);
+        auto createPlatformWindowSurface = egl.resolve<PFNEGLCREATEPLATFORMWINDOWSURFACEEXTPROC>(
+                "eglCreatePlatformWindowSurfaceEXT");
+        if (createPlatformWindowSurface)
+            m_surface = createPlatformWindowSurface(display, m_config, &m_window, nullptr);
         return;
     }
 
 #if QT_CONFIG(egl_x11)
-    m_surface = eglCreateWindowSurface(m_glIntegration->eglDisplay(), m_config, m_window, nullptr);
+    m_surface = eglCreateWindowSurface(display, m_config, m_window, nullptr);
 #endif
 }
 

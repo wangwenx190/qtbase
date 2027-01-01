@@ -72,6 +72,28 @@ qt_internal_add_resource(tst_rcc "size-1"
         ${size-1_resource_files}
 )
 
+qt_internal_add_resource(tst_rcc "embedded-lzma2"
+    PREFIX
+        "/embedded-lzma2"
+    BASE
+        "data/binary/aliasdir"
+    FILES
+        "data/binary/aliasdir/compressme.txt"
+    OPTIONS
+        --format-version 3 --compress-algo lzma2 --compress 0
+)
+
+qt_internal_add_resource(tst_rcc "embedded-lzma"
+    PREFIX
+        "/embedded-lzma"
+    BASE
+        "data/binary/aliasdir"
+    FILES
+        "data/binary/aliasdir/compressme.txt"
+    OPTIONS
+        --format-version 3 --compress-algo lzma --compress 0
+)
+
 # Add dependencies that are implicitly used inside the test
 add_dependencies(tst_rcc
     Qt::rcc
