@@ -2534,9 +2534,11 @@ bool QRhiVulkan::recreateSwapChain(QRhiSwapChain *swapChain)
     // with VK_ERROR_NATIVE_WINDOW_IN_USE_KHR if the old swapchain is provided)
     const bool reuseExisting = swapChainD->sc && swapChainD->lastConnectedSurface == swapChainD->surface;
 
+#if 0 // Maybe useful but add too much noise.
     qCDebug(QRHI_LOG_INFO, "Creating %s swapchain of %u buffers, size %dx%d, presentation mode %d",
             reuseExisting ? "recycled" : "new",
             reqBufferCount, swapChainD->pixelSize.width(), swapChainD->pixelSize.height(), presentMode);
+#endif
 
     VkSwapchainCreateInfoKHR swapChainInfo = {};
     swapChainInfo.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
@@ -3562,6 +3564,7 @@ void QRhiVulkan::beginPass(QRhiCommandBuffer *cb,
     cbD->recordingPass = QVkCommandBuffer::RenderPass;
     cbD->passUsesSecondaryCb = flags.testFlag(QRhiCommandBuffer::ExternalContent);
     cbD->currentTarget = rt;
+    cbD->passPixelSize = rtD->pixelSize;
 
     // No copy operations or image layout transitions allowed after this point
     // (up until endPass) as we are going to begin the renderpass.
@@ -6479,7 +6482,7 @@ void QRhiVulkan::setGraphicsPipeline(QRhiCommandBuffer *cb, QRhiGraphicsPipeline
         cbD->currentComputePipeline = nullptr;
         cbD->currentPipelineGeneration = psD->generation;
 
-        if (cbD->hasCustomScissorSet && !psD->m_flags.testFlag(QRhiGraphicsPipeline::UsesScissor))
+        if (cbD->currentScissor && !psD->m_flags.testFlag(QRhiGraphicsPipeline::UsesScissor))
             setDefaultScissor(cbD);
 
         // Binding a pipeline with a static stencil reference value (0)
@@ -6867,10 +6870,11 @@ void QRhiVulkan::setVertexInput(QRhiCommandBuffer *cb,
 
 void QRhiVulkan::setDefaultScissor(QVkCommandBuffer *cbD)
 {
-    cbD->hasCustomScissorSet = false;
+    cbD->currentScissor.reset();
+    cbD->defaultScissorValid = true;
 
-    const QSize outputSize = cbD->currentTarget->pixelSize();
-    std::array<float, 4> vp = cbD->currentViewport.viewport();
+    const QSize outputSize = cbD->passPixelSize;
+    std::array<float, 4> vp = cbD->currentViewport.value_or(QRhiViewport()).viewport();
     float x = 0, y = 0, w = 0, h = 0;
 
     if (qFuzzyIsNull(vp[2]) && qFuzzyIsNull(vp[3])) {
@@ -6902,7 +6906,17 @@ void QRhiVulkan::setViewport(QRhiCommandBuffer *cb, const QRhiViewport &viewport
 {
     QVkCommandBuffer *cbD = QRHI_RES(QVkCommandBuffer, cb);
     Q_ASSERT(cbD->recordingPass == QVkCommandBuffer::RenderPass);
-    const QSize outputSize = cbD->currentTarget->pixelSize();
+    // A pipeline switch may require an implicit scissor for the same viewport.
+    if (cbD->currentViewport == viewport) {
+        if (!cbD->defaultScissorValid && cbD->currentGraphicsPipeline
+            && !cbD->currentGraphicsPipeline->flags().testFlag(QRhiGraphicsPipeline::UsesScissor))
+        {
+            setDefaultScissor(cbD);
+        }
+        return;
+    }
+
+    const QSize outputSize = cbD->passPixelSize;
 
     // x,y is top-left in VkViewport but bottom-left in QRhiViewport
     float x, y, w, h;
@@ -6926,6 +6940,7 @@ void QRhiVulkan::setViewport(QRhiCommandBuffer *cb, const QRhiViewport &viewport
     }
 
     cbD->currentViewport = viewport;
+    cbD->defaultScissorValid = false;
     if (cbD->currentGraphicsPipeline
         && !cbD->currentGraphicsPipeline->flags().testFlag(QRhiGraphicsPipeline::UsesScissor))
     {
@@ -6940,7 +6955,10 @@ void QRhiVulkan::setScissor(QRhiCommandBuffer *cb, const QRhiScissor &scissor)
     Q_ASSERT(!cbD->currentGraphicsPipeline
              || QRHI_RES(QVkGraphicsPipeline, cbD->currentGraphicsPipeline)
                         ->m_flags.testFlag(QRhiGraphicsPipeline::UsesScissor));
-    const QSize outputSize = cbD->currentTarget->pixelSize();
+    if (cbD->currentScissor == scissor)
+        return;
+
+    const QSize outputSize = cbD->passPixelSize;
 
     // x,y is top-left in VkRect2D but bottom-left in QRhiScissor
     int x, y, w, h;
@@ -6961,7 +6979,8 @@ void QRhiVulkan::setScissor(QRhiCommandBuffer *cb, const QRhiScissor &scissor)
         cmd.cmd = QVkCommandBuffer::Command::SetScissor;
     }
 
-    cbD->hasCustomScissorSet = true;
+    cbD->currentScissor = scissor;
+    cbD->defaultScissorValid = false;
 }
 
 void QRhiVulkan::setBlendConstants(QRhiCommandBuffer *cb, const QColor &c)

@@ -48,6 +48,7 @@
 #include <QtCore/qdebug.h>
 #include <QtCore/qlibraryinfo.h>
 #include <QtCore/qoperatingsystemversion.h>
+#include <QtCore/qscopeguard.h>
 
 #include <dwmapi.h>
 
@@ -58,6 +59,8 @@
 #include <shellscalingapi.h>
 
 #include <private/qdxgivsyncservice_p.h>
+
+#include <utility>
 
 #ifndef GWL_HWNDPARENT
 #    define GWL_HWNDPARENT (-8)
@@ -169,8 +172,6 @@ static QByteArray debugWinExStyle(DWORD exStyle)
         rc += " WS_EX_NOACTIVATE";
     if (exStyle & WS_EX_NOPARENTNOTIFY)
         rc += " WS_EX_NOPARENTNOTIFY";
-    if (exStyle & WS_EX_NOREDIRECTIONBITMAP)
-        rc += " WS_EX_NOREDIRECTIONBITMAP";
     if (exStyle & WS_EX_RIGHT)
         rc += " WS_EX_RIGHT";
     if (exStyle & WS_EX_RIGHTSCROLLBAR)
@@ -820,7 +821,6 @@ void WindowCreationData::fromWindow(const QWindow *w, const Qt::WindowFlags flag
     if (topLevel) {
         if ((type == Qt::Window || dialog || tool)) {
             if (!(flags & Qt::FramelessWindowHint)) {
-                style |= WS_POPUP;
                 if (flags & Qt::MSWindowsFixedSizeDialogHint) {
                     style |= WS_DLGFRAME;
                 } else {
@@ -856,10 +856,6 @@ void WindowCreationData::fromWindow(const QWindow *w, const Qt::WindowFlags flag
         // NOTE: WS_EX_TRANSPARENT flag can make mouse inputs fall through a layered window
         if (flagsIn & Qt::WindowTransparentForInput)
             exStyle |= WS_EX_TRANSPARENT;
-
-        // Currently only compatible with D3D surfaces, use it with care.
-        if (qEnvironmentVariableIntValue("QT_QPA_DISABLE_REDIRECTION_SURFACE"))
-            exStyle |= WS_EX_NOREDIRECTIONBITMAP;
     }
 }
 
@@ -1693,11 +1689,13 @@ QSurfaceFormat QWindowsWindow::format() const
 
 void QWindowsWindow::fireExpose(const QRegion &region, bool force)
 {
+    if (m_startupColor.isValid() && (!region.isEmpty() || force))
+        return;
     if (region.isEmpty() && !force)
         clearFlag(Exposed);
     else
         setFlag(Exposed);
-    QWindowSystemInterface::handleExposeEvent(window(), region);
+    QWindowSystemInterface::handleExposeEvent<QWindowSystemInterface::SynchronousDelivery>(window(), region);
 }
 
 void QWindowsWindow::fireFullExpose(bool force)
@@ -1855,13 +1853,75 @@ QWindowsWindowData
     return result;
 }
 
+static bool fillStartupBackground(HDC dc, const RECT &rect, const QColor &color)
+{
+    const auto brush = CreateSolidBrush(RGB(color.red(), color.green(), color.blue()));
+    if (!brush)
+        return false;
+    const bool painted = FillRect(dc, &rect, brush) != 0;
+    DeleteObject(brush);
+    return painted;
+}
+
+void QWindowsWindow::showWithStartupBackground()
+{
+    const bool firstShow = std::exchange(m_firstShow, false);
+    const QColor color = firstShow && !m_data.embedded && !isLayered()
+            && !testFlag(Exposed) ? opaqueStartupColor() : QColor();
+    const HWND hwnd = m_data.hwnd;
+    const BOOL cloak = TRUE;
+    if (!color.isValid()
+        || FAILED(DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak)))) {
+        show_sys();
+        return;
+    }
+
+    const QPointer<QWindow> windowGuard = window();
+    const auto uncloak = qScopeGuard([this, hwnd, windowGuard] {
+        if (!windowGuard || windowGuard->handle() != this)
+            return;
+        const BOOL cloak = FALSE;
+        DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
+    });
+
+    m_startupColor = color; // Suppress synchronous expose while ShowWindow sends messages.
+    show_sys();
+    if (!windowGuard || windowGuard->handle() != this || !windowGuard->isVisible())
+        return;
+
+    bool painted = false;
+    if (HDC dc = GetDC(hwnd)) {
+        RECT rect;
+        painted = GetClientRect(hwnd, &rect) && fillStartupBackground(dc, rect, color);
+        if (painted)
+            GdiFlush();
+        ReleaseDC(hwnd, dc);
+    }
+
+    QMetaObject::invokeMethod(window(), [this, w = window(), painted] {
+        if (w->handle() != this || !m_startupColor.isValid())
+            return;
+        const HWND hwnd = m_data.hwnd;
+        if (painted && IsWindowVisible(hwnd) && !IsIconic(hwnd))
+            DwmFlush(); // Give the uncloaked background a composition pass before rendering.
+        // Empty braces select operator=(Qt::GlobalColor), leaving a valid
+        // color that would suppress every subsequent expose event.
+        m_startupColor = QColor();
+        if (IsWindowVisible(hwnd) && !IsIconic(hwnd))
+            fireFullExpose();
+    }, Qt::QueuedConnection);
+}
+
 void QWindowsWindow::setVisible(bool visible)
 {
     const QWindow *win = window();
     qCDebug(lcQpaWindow) << __FUNCTION__ << this << win << m_data.hwnd << visible;
     if (m_data.hwnd) {
         if (visible) {
-            show_sys();
+            const QPointer<QWindow> windowGuard = window();
+            showWithStartupBackground();
+            if (!windowGuard || windowGuard->handle() != this)
+                return;
 
             // When the window is layered, we won't get WM_PAINT, and "we" are in control
             // over the rendering of the window
@@ -1874,6 +1934,7 @@ void QWindowsWindow::setVisible(bool visible)
             if (win->type() == Qt::Popup && !win->parent() && !QGuiApplication::focusWindow())
                 SetForegroundWindow(m_data.hwnd);
         } else {
+            m_startupColor = QColor();
             if (hasMouseCapture())
                 setMouseGrabEnabled(false);
             if (window()->flags() & Qt::Popup) // from QWidgetPrivate::hide_sys(), activate other
@@ -1926,11 +1987,19 @@ bool QWindowsWindow::isEmbedded() const
 
 QPoint QWindowsWindow::mapToGlobal(const QPoint &pos) const
 {
+    // Windows parks iconic HWNDs at (-32000, -32000). Keep mapping
+    // relative to Qt's last client geometry while minimized.
+    if ((m_windowState & Qt::WindowMinimized) && window()->isTopLevel())
+        return pos + m_data.geometry.topLeft();
     return m_data.hwnd ? QWindowsGeometryHint::mapToGlobal(m_data.hwnd, pos) : pos;
 }
 
 QPoint QWindowsWindow::mapFromGlobal(const QPoint &pos) const
 {
+    // Windows parks iconic HWNDs at (-32000, -32000). Keep mapping
+    // relative to Qt's last client geometry while minimized.
+    if ((m_windowState & Qt::WindowMinimized) && window()->isTopLevel())
+        return pos - m_data.geometry.topLeft();
     return m_data.hwnd ? QWindowsGeometryHint::mapFromGlobal(m_data.hwnd, pos) : pos;
 }
 
@@ -1978,7 +2047,8 @@ static void setMinimizedGeometry(HWND hwnd, const QRect &r)
     windowPlacement.length = sizeof(WINDOWPLACEMENT);
     if (GetWindowPlacement(hwnd, &windowPlacement)) {
         windowPlacement.showCmd = SW_SHOWMINIMIZED;
-        windowPlacement.rcNormalPosition = RECTfromQRect(r);
+        windowPlacement.rcNormalPosition =
+                RECTfromQRect(r.translated(-windowPlacementOffset(hwnd, r.topLeft())));
         SetWindowPlacement(hwnd, &windowPlacement);
     }
 }
@@ -2451,10 +2521,9 @@ void QWindowsWindow::handleGeometryChange()
     // customization frameworks.
     if (m_data.geometry == previousGeometry)
         return;
-    QWindowSystemInterface::handleGeometryChange(window(), m_data.geometry);
-    // QTBUG-32121: OpenGL/normal windows (with exception of ANGLE
-    // which we no longer support in Qt 6) do not receive expose
-    // events when shrinking, synthesize.
+    QWindowSystemInterface::handleGeometryChange<QWindowSystemInterface::SynchronousDelivery>(window(), m_data.geometry);
+    // QTBUG-32121: OpenGL/normal windows do not receive expose events when
+    // shrinking, synthesize.
     if (isExposed()
         && m_data.geometry.size() != previousGeometry.size() // Exclude plain move
         // One dimension grew -> Windows will send expose, no need to synthesize.
@@ -2462,17 +2531,11 @@ void QWindowsWindow::handleGeometryChange()
         fireFullExpose(true);
     }
 
-    const bool wasSync = testFlag(SynchronousGeometryChangeEvent);
     checkForScreenChanged();
-
-    if (testFlag(SynchronousGeometryChangeEvent))
-        QWindowSystemInterface::flushWindowSystemEvents(QEventLoop::ExcludeUserInputEvents);
 
     if (!testFlag(ResizeMoveActive))
         updateRestoreGeometry();
 
-    if (!wasSync)
-        clearFlag(SynchronousGeometryChangeEvent);
     qCDebug(lcQpaEvents) << __FUNCTION__ << this << window() << m_data.geometry;
 
     if (m_data.flags & Qt::ExpandedClientAreaHint) {
@@ -2566,7 +2629,10 @@ static inline bool isSoftwareGl()
 bool QWindowsWindow::handleWmPaint(HWND hwnd, UINT message,
                                          WPARAM, LPARAM, LRESULT *result)
 {
-    if (message == WM_ERASEBKGND) { // Backing store - ignored.
+    if (message == WM_ERASEBKGND) {
+        // BeginPaint can request erasure synchronously. The backing store
+        // already covers the dirty region in WM_PAINT. An extra full expose
+        // here can re-enter painting and defeat partial updates.
         *result = 1;
         return true;
     }
@@ -2580,17 +2646,22 @@ bool QWindowsWindow::handleWmPaint(HWND hwnd, UINT message,
 
     // GL software rendering (QTBUG-58178) with some AMD cards
     // (QTBUG-60527) need InvalidateRect() to suppress artifacts while resizing.
-    if (testFlag(OpenGLSurface) && isSoftwareGl())
+    if (!m_startupColor.isValid() && testFlag(OpenGLSurface) && isSoftwareGl())
         InvalidateRect(hwnd, nullptr, false);
 
     BeginPaint(hwnd, &ps);
+
+    if (m_startupColor.isValid()) {
+        if (ps.hdc)
+            fillStartupBackground(ps.hdc, ps.rcPaint, m_startupColor);
+        EndPaint(hwnd, &ps);
+        return true;
+    }
 
     // If the a window is obscured by another window (such as a child window)
     // we still need to send isExposed=true, for compatibility.
     // Our tests depend on it.
     fireExpose(QRegion(qrectFromRECT(ps.rcPaint)), true);
-    if (!QWindowsContext::instance()->asyncExpose())
-        QWindowSystemInterface::flushWindowSystemEvents(QEventLoop::ExcludeUserInputEvents);
 
     EndPaint(hwnd, &ps);
     return true;
@@ -2665,7 +2736,6 @@ void QWindowsWindow::handleWindowStateChange(Qt::WindowStates state)
     QWindowSystemInterface::handleWindowStateChanged(window(), state);
     if (state & Qt::WindowMinimized) {
         handleHidden();
-        QWindowSystemInterface::flushWindowSystemEvents(QEventLoop::ExcludeUserInputEvents); // Tell QQuickWindow to stop rendering now.
     } else {
         if (m_data.flags.testFlag(Qt::ExpandedClientAreaHint))
             updateCustomTitlebar();
@@ -2673,8 +2743,6 @@ void QWindowsWindow::handleWindowStateChange(Qt::WindowStates state)
             WINDOWPLACEMENT windowPlacement{};
             windowPlacement.length = sizeof(WINDOWPLACEMENT);
             GetWindowPlacement(m_data.hwnd, &windowPlacement);
-            const RECT geometry = RECTfromQRect(m_data.restoreGeometry);
-            windowPlacement.rcNormalPosition = geometry;
             correctWindowPlacement(windowPlacement);
 
             // Even if the window is hidden, windowPlacement's showCmd is not SW_HIDE, so change it
@@ -2687,23 +2755,16 @@ void QWindowsWindow::handleWindowStateChange(Qt::WindowStates state)
         // QTBUG-17548: We send expose events when receiving WM_Paint, but for
         // layered windows and transient children, we won't receive any WM_Paint.
         QWindow *w = window();
-        bool exposeEventsSent = false;
-        if (isLayered()) {
+        if (isLayered())
             fireFullExpose();
-            exposeEventsSent = true;
-        }
         const QWindowList allWindows = QGuiApplication::allWindows();
         for (QWindow *child : allWindows) {
             if (child != w && child->isVisible() && child->transientParent() == w) {
                 QWindowsWindow *platformWindow = QWindowsWindow::windowsWindowOf(child);
-                if (platformWindow && platformWindow->isLayered()) {
+                if (platformWindow && platformWindow->isLayered())
                     platformWindow->fireFullExpose();
-                    exposeEventsSent = true;
-                }
             }
         }
-        if (exposeEventsSent && !QWindowsContext::instance()->asyncExpose())
-            QWindowSystemInterface::flushWindowSystemEvents(QEventLoop::ExcludeUserInputEvents);
     }
 }
 
@@ -2729,14 +2790,14 @@ void QWindowsWindow::correctWindowPlacement(WINDOWPLACEMENT &windowPlacement)
 {
     static const auto windows11 = QOperatingSystemVersion::Windows11_21H2;
     static const bool isWindows10 = QOperatingSystemVersion::current() < windows11;
-    if (!isWindows10)
-        return;
-
-    // Correct normal position by placement offset on Windows 10
-    // (where task bar can be on any side of the screen)
+    // WINDOWPLACEMENT uses workspace coordinates on Windows 11 as well.
+    // A taskbar or another app bar can reserve the left or top edge.
     const QPoint offset = windowPlacementOffset(m_data.hwnd, m_data.restoreGeometry.topLeft());
     windowPlacement.rcNormalPosition = RECTfromQRect(m_data.restoreGeometry.translated(-offset));
     qCDebug(lcQpaWindow) << "Corrected normal position by" << -offset;
+
+    if (!isWindows10)
+        return;
 
     // A bug in windows 10 grows
     // - ptMaxPosition.x by the task bar's width, if it's on the left
@@ -2851,14 +2912,9 @@ void QWindowsWindow::setWindowState_sys(Qt::WindowStates newState)
                     setRestoreMaximizedFlag(m_data.hwnd, newState & Qt::WindowMaximized);
             } else {
                 const UINT swpf = SWP_FRAMECHANGED | SWP_NOACTIVATE;
-                const bool wasSync = testFlag(SynchronousGeometryChangeEvent);
-                setFlag(SynchronousGeometryChangeEvent);
                 SetWindowPos(m_data.hwnd, HWND_TOP, screenGeometry.left(), screenGeometry.top(), screenGeometry.width(), screenGeometry.height(), swpf);
-                if (!wasSync)
-                    clearFlag(SynchronousGeometryChangeEvent);
                 clearFlag(MaximizeToFullScreen);
-                QWindowSystemInterface::handleGeometryChange(window(), screenGeometry);
-                QWindowSystemInterface::flushWindowSystemEvents(QEventLoop::ExcludeUserInputEvents);
+                QWindowSystemInterface::handleGeometryChange<QWindowSystemInterface::SynchronousDelivery>(window(), screenGeometry);
             }
         } else {
             // Restore saved state.
@@ -2884,16 +2940,12 @@ void QWindowsWindow::setWindowState_sys(Qt::WindowStates newState)
                 UINT swpf = SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE;
                 if (!m_savedFrameGeometry.isValid())
                     swpf |= SWP_NOSIZE | SWP_NOMOVE;
-                const bool wasSync = testFlag(SynchronousGeometryChangeEvent);
-                setFlag(SynchronousGeometryChangeEvent);
                 // After maximized/fullscreen; the window can be in a maximized state. Clear
                 // it before applying the normal geometry.
                 if (windowVisibility_sys(m_data.hwnd) == QWindow::Maximized)
                     ShowWindow(m_data.hwnd, SW_SHOWNOACTIVATE);
                 SetWindowPos(m_data.hwnd, nullptr, m_savedFrameGeometry.x(), m_savedFrameGeometry.y(),
                              m_savedFrameGeometry.width(), m_savedFrameGeometry.height(), swpf);
-                if (!wasSync)
-                    clearFlag(SynchronousGeometryChangeEvent);
                 // preserve maximized state
                 if (visible) {
                     setFlag(WithinMaximize);

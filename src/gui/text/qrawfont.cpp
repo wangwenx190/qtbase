@@ -772,11 +772,13 @@ QRawFont QRawFont::fromFont(const QFont &font, QFontDatabase::WritingSystem writ
         fe = multiEngine->engine(0);
 
         if (script > QChar::Script_Latin) {
-            // keep in sync with QFontEngineMulti::loadEngine()
+            // Unlike a glyph fallback candidate, this query is for the font
+            // preferred for the requested writing system.
             QFontDef request(multiEngine->fontDef);
             request.styleStrategy |= QFont::NoFontMerging;
 
-            if (QFontEngine *engine = QFontDatabasePrivate::findFont(request, script, true)) {
+            if (QFontEngine *engine = QFontDatabasePrivate::findFont(
+                        request, script, QFontDatabasePrivate::PreferScript)) {
                 if (request.weight > QFont::Normal)
                     engine->fontDef.weight = request.weight;
                 if (request.style > QFont::StyleNormal)

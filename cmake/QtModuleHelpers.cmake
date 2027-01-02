@@ -458,6 +458,7 @@ function(qt_internal_add_module target)
         endif()
 
         qt_set_common_target_properties(${target})
+        qt_internal_enable_clang_release_lto(${target})
 
         if (WIN32 AND BUILD_SHARED_LIBS)
             _qt_internal_generate_win32_rc_file(${target})

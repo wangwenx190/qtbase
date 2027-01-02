@@ -7,6 +7,7 @@
 
 #include <QtCore/qt_windows.h>
 #include <QtCore/qpointer.h>
+#include <QtGui/qcolor.h>
 #include "qwindowsapplication.h"
 #include "qwindowscursor.h"
 
@@ -198,7 +199,7 @@ public:
         BlockedByModal = 0x100,
         SizeGripOperation = 0x200,
         FrameStrutEventsEnabled = 0x400,
-        SynchronousGeometryChangeEvent = 0x800,
+        //SynchronousGeometryChangeEvent = 0x800,
         WithinSetStyle = 0x1000,
         WithinDestroy = 0x2000,
         TouchRegistered = 0x4000,
@@ -365,6 +366,7 @@ public:
 
 private:
     inline void show_sys() const;
+    void showWithStartupBackground();
     inline QWindowsWindowData setWindowFlags_sys(Qt::WindowFlags wt, unsigned flags = 0) const;
     inline bool isFullScreen_sys() const;
     inline void setWindowState_sys(Qt::WindowStates newState);
@@ -388,6 +390,8 @@ private:
     HDC m_hdc = nullptr;
     Qt::WindowStates m_windowState = Qt::WindowNoState;
     QString m_windowTitle;
+    QColor m_startupColor;
+    bool m_firstShow = true;
     qreal m_opacity = 1;
 #ifndef QT_NO_CURSOR
     CursorHandlePtr m_cursor;

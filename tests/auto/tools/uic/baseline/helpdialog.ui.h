@@ -101,7 +101,7 @@ public:
 
         vboxLayout1->addWidget(listContents);
 
-        QIcon icon(QIcon::fromTheme(QString::fromUtf8("edit-copy")));
+        QIcon icon(QIcon::fromTheme(QStringLiteral("edit-copy")));
         tabWidget->addTab(contentPage, icon, QString());
         indexPage = new QWidget();
         indexPage->setObjectName("indexPage");

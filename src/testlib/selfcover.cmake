@@ -5,6 +5,8 @@
 # Hand crafted file based on selfcover.pri
 #
 
+# Testlib self-coverage is not built in this fork.
+#[=[
 # Overwrite CMake compiler
 function(__qt_testlib_patch_compiler_name variable)
     get_filename_component(name ${${variable}} NAME)
@@ -20,7 +22,9 @@ endif()
 
 # This enables verification that testlib itself is adequately tested,
 # as a grounds for trusting that testing with it is useful.
+]=]
 function(qt_internal_apply_testlib_coverage_options target)
+    #[=[
     if (NOT FEATURE_testlib_selfcover)
         return()
     endif()
@@ -40,4 +44,5 @@ function(qt_internal_apply_testlib_coverage_options target)
     target_link_options(${target} PRIVATE
         ${testlib_coverage_options}
     )
+    ]=]
 endfunction()

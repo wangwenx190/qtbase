@@ -18,12 +18,14 @@ private slots:
     void totalCost();
     void clear();
     void insert();
+    void replaceAtCapacity();
     void contains();
     void operator_bracket_bracket();
     void remove();
     void take();
     void axioms_on_key_type();
     void largeCache();
+    void growthPreservesRecency();
     void internalChainOrderAfterEntryUpdate();
     void emplaceLowerCost();
     void trimWithMovingAcrossSpans();
@@ -211,6 +213,21 @@ void tst_QCache::clear()
     QCOMPARE(Foo::count, 0);
 }
 
+void tst_QCache::replaceAtCapacity()
+{
+    QCache<int, int> cache(3);
+    cache.insert(1, new int(1));
+    cache.insert(2, new int(2), 2);
+    cache.insert(2, new int(3), 2);
+    QCOMPARE(cache.size(), 2);
+    QCOMPARE(cache.totalCost(), 3);
+    QCOMPARE(*cache[2], 3);
+    QVERIFY(cache.contains(1));
+    cache.insert(3, new int(4));
+    QVERIFY(!cache.contains(1));
+    QVERIFY(cache.contains(2));
+}
+
 void tst_QCache::insert()
 {
     QCache<QString, Foo> cache;
@@ -390,6 +407,26 @@ void tst_QCache::axioms_on_key_type()
     foo.take(KeyType(789));
 // If this fails, contact the maintaner
     QVERIFY(sizeof(QHash<int, int>) == sizeof(void *));
+}
+
+void tst_QCache::growthPreservesRecency()
+{
+    QCache<int, int> cache(4096);
+    for (int i = 0; i < 64; ++i)
+        QVERIFY(cache.insert(i, new int(i), 2));
+    QVERIFY(cache.insert(0, new int(10000), 2));
+    QCOMPARE(cache.size(), 64);
+    for (int i = 64; i < 1025; ++i)
+        QVERIFY(cache.insert(i, new int(i), 2));
+    QCOMPARE(cache.totalCost(), 2050);
+    cache.setMaxCost(1924);
+    QCOMPARE(cache.size(), 962);
+    QVERIFY(!cache.contains(63));
+    QVERIFY(cache.contains(0));
+    QVERIFY(cache.contains(64));
+    cache.setMaxCost(1922);
+    QVERIFY(!cache.contains(0));
+    QCOMPARE(*cache[64], 64);
 }
 
 void tst_QCache::largeCache()

@@ -27,6 +27,10 @@ project(QtBase
     LANGUAGES CXX C
 )
 
+if(NOT QT_SUPERBUILD)
+    include(cmake/QtCpuBaseline.cmake)
+endif()
+
 if(UNIX AND NOT ANDROID)
   enable_language(ASM)
 endif()

@@ -652,12 +652,8 @@ int QHeaderView::logicalIndexAt(int position) const
 int QHeaderView::sectionSize(int logicalIndex) const
 {
     Q_D(const QHeaderView);
-    if (isSectionHidden(logicalIndex))
-        return 0;
-    if (logicalIndex < 0 || logicalIndex >= count())
-        return 0;
-    int visual = visualIndex(logicalIndex);
-    if (visual == -1)
+    const int visual = visualIndex(logicalIndex);
+    if (visual < 0 || d->isVisualIndexHidden(visual))
         return 0;
     d->executePostedResize();
     return d->headerSectionSize(visual);
@@ -697,8 +693,6 @@ int QHeaderView::sectionPosition(int logicalIndex) const
 int QHeaderView::sectionViewportPosition(int logicalIndex) const
 {
     Q_D(const QHeaderView);
-    if (logicalIndex >= count())
-        return -1;
     int position = sectionPosition(logicalIndex);
     if (position < 0)
         return position; // the section was hidden
@@ -1093,7 +1087,7 @@ int QHeaderView::visualIndex(int logicalIndex) const
         return -1;
     d->executePostedLayout();
 
-    if (logicalIndex >= count())
+    if (logicalIndex >= d->sectionCount())
         return -1;
 
     if (d->noSectionMemoryUsage())

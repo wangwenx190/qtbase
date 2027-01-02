@@ -28,6 +28,31 @@
 
 QT_BEGIN_NAMESPACE
 namespace QtMocHelpers {
+// moc knows the declaring class and local index. Its base classes may be
+// imported from other libraries, so resolve their immutable counts just once
+// per declaring class. Never cache offsets of dynamic metaobjects.
+template <typename T> inline int signalOffset()
+{
+    static const int offset = [] {
+        int result = 0;
+        auto *mo = &T::staticMetaObject;
+        while ((mo = mo->superClass()))
+            result += int(mo->d.data[13]); // signal count in metaObjectData()
+        return result;
+    }();
+    return offset;
+}
+
+template <typename Ret, typename T, typename... Args>
+inline void activate(T *sender, int localIndex, Ret *ret, const Args &...args)
+{
+    void *argv[] = {
+        const_cast<void *>(reinterpret_cast<const volatile void *>(ret)),
+        const_cast<void *>(reinterpret_cast<const volatile void *>(std::addressof(args)))...
+    };
+    T::staticMetaObject.activate(sender, signalOffset<T>(), localIndex, argv);
+}
+
 // The maximum Size of a string literal is 2 GB on 32-bit and 4 GB on 64-bit
 // (but the compiler is likely to give up before you get anywhere near that much)
 static constexpr size_t MaxStringSize =

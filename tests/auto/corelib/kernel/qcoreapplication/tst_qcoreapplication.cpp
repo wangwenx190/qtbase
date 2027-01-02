@@ -64,7 +64,7 @@ class Thread : public QDaemonThread
 {
     void run() override
     {
-        QThreadData *data = QThreadData::current();
+        QThreadData *data = QThreadData::get2(QThread::currentThread());
         QVERIFY(!data->requiresCoreApplication);        // daemon thread
         data->requiresCoreApplication = requiresCoreApplication;
         QThread::run();
@@ -603,6 +603,17 @@ void tst_QCoreApplication::postEvent()
     spy.recordedEvents.clear();
     QCoreApplication::sendPostedEvents();
     QCOMPARE(spy.recordedEvents, expected);
+
+    // A filtered drain may discard the delivered prefix. Keep the remaining
+    // receiver and any event posted during delivery in their original order.
+    QCoreApplication::postEvent(&odd, new QEvent(QEvent::Type(QEvent::User + 1)));
+    QCoreApplication::postEvent(&even, new QEvent(QEvent::Type(QEvent::User + 2)));
+    QCoreApplication::sendPostedEvents(&odd, QEvent::User + 1);
+    QCOMPARE(spy.recordedEvents, QList<int>{QEvent::User + 1});
+    QCoreApplication::sendPostedEvents();
+    QCOMPARE(spy.recordedEvents, (QList<int>{QEvent::User + 1, QEvent::User + 2, QEvent::User + 11}));
+    QCoreApplication::removePostedEvents(&odd);
+    QCoreApplication::removePostedEvents(&even);
 }
 
 void tst_QCoreApplication::removePostedEvents()

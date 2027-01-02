@@ -420,6 +420,11 @@ bool qrhi_toTopLeftRenderTargetRect(const QSize &outputSize, const std::array<T,
     *h = inputHeight;
 
     if (boundingMode == Bounded) {
+        // Most scissors are already inside the target. Retain the clamped
+        // origin for empty rectangles on the right and bottom edges.
+        if (*x >= 0 && *y >= 0 && *x < outputWidth && *y < outputHeight
+            && *w <= outputWidth - *x && *h <= outputHeight - *y)
+            return true;
         const T widthOffset = *x < 0 ? -*x : 0;
         const T heightOffset = *y < 0 ? -*y : 0;
         *w = *x < outputWidth ? qMax<T>(0, inputWidth - widthOffset) : 0;
@@ -493,9 +498,9 @@ public:
     {
         return d ? d->size : 0;
     }
-    quint32 largeAlloc() const
+    qsizetype largeAlloc() const
     {
-        return d ? d->largeData.size() : 0;
+        return d ? d->largeData.capacity() : 0;
     }
     void assign(const char *s, quint32 size)
     {
@@ -512,7 +517,7 @@ public:
             memcpy(d->smallData, s, size);
         } else {
             if (QRHI_LOG_RUB().isDebugEnabled() && largeAlloc() < size)
-                qDebug("[rub] QRhiBufferData %p/%p new large data allocation %u -> %u", this, d, largeAlloc(), size);
+                qDebug("[rub] QRhiBufferData %p/%p new large data allocation %lld -> %u", this, d, qlonglong(largeAlloc()), size);
             d->largeData.assign(QByteArrayView(s, size)); // keeps capacity
         }
     }
@@ -736,6 +741,8 @@ public:
         }
     };
 
+    // Only large assignments and merges can increase retained heap capacity.
+    bool checkBufferCapacity = false;
     int activeBufferOpCount = 0; // this is the real number of used elements in bufferOps, not bufferOps.count()
     static const int BUFFER_OPS_STATIC_ALLOC = 64;
     QVarLengthArray<BufferOp, BUFFER_OPS_STATIC_ALLOC> bufferOps;
@@ -994,12 +1001,29 @@ class QRhiBackendCommandList
 public:
     QRhiBackendCommandList() = default;
     ~QRhiBackendCommandList() { delete[] v; }
-    inline void reset() { p = 0; }
+    inline void reset() {
+        // Avoid retaining a large one-off upload for the lifetime of a window.
+        if (a > 4 * GROW && p < a / 4) {
+            if (++smallFrames == 120) {
+                delete[] v;
+                v = nullptr;
+                a = 0;
+                smallFrames = 0;
+            }
+        } else {
+            smallFrames = 0;
+        }
+        p = 0;
+    }
     inline bool isEmpty() const { return p == 0; }
     inline T &get() {
         if (p == a) {
-            a += GROW;
-            T *nv = new T[a];
+            // Geometric growth bounds the total number of copied commands.
+            // Start small for lightweight passes and keep the hot path inline.
+            constexpr qsizetype minimum = qMax(1, GROW / 4);
+            const qsizetype capacity = a + qMax(minimum, a / 2);
+            T *nv = new T[capacity];
+            a = capacity;
             if (v) {
                 memcpy(nv, v, p * sizeof(T));
                 delete[] v;
@@ -1016,8 +1040,9 @@ public:
 private:
     Q_DISABLE_COPY(QRhiBackendCommandList)
     T *v = nullptr;
-    int a = 0;
-    int p = 0;
+    qsizetype a = 0;
+    qsizetype p = 0;
+    int smallFrames = 0;
 };
 
 struct QRhiRenderTargetAttachmentTracker

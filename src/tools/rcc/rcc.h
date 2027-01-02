@@ -57,6 +57,8 @@ public:
     enum class CompressionAlgorithm {
         Zlib,
         Zstd,
+        Lzma,
+        Lzma2,
 
         Best = 99,
         None = -1
@@ -83,9 +85,6 @@ public:
 
     int formatVersion() const { return m_formatVersion; }
 
-    void setNoZstd(bool v) { m_noZstd = v; }
-    bool noZstd() const { return m_noZstd; }
-
 private:
     struct Strings {
         Strings();
@@ -103,9 +102,10 @@ private:
     };
     friend class RCCFileInfo;
     void reset();
-    bool addFile(const QString &alias, RCCFileInfo file);
+    bool addFile(const QString &alias, RCCFileInfo file, bool listMode);
     bool interpretResourceFile(QIODevice *inputDevice, const QString &file,
         QString currentPath = QString(), bool listMode = false);
+    bool outputLargeBinary(QIODevice &outDevice);
     bool writeHeader();
     bool writeDataBlobs();
     bool writeDataNames();
@@ -146,7 +146,6 @@ private:
     QIODevice *m_outDevice;
     QByteArray m_out;
     quint8 m_formatVersion;
-    bool m_noZstd;
 };
 
 QT_END_NAMESPACE

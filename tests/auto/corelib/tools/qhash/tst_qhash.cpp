@@ -33,6 +33,7 @@ private slots:
     void insert1();
     void erase();
     void erase_edge_case();
+    void eraseWrappedCluster();
     void key();
     void keys();
 
@@ -586,6 +587,35 @@ void tst_QHash::erase()
     last entry in a QHash, the returned iterator would not point to the end()
     iterator.
 */
+namespace {
+struct WrappedKey
+{
+    int key;
+    friend bool operator==(WrappedKey a, WrappedKey b) { return a.key == b.key; }
+    friend size_t qHash(WrappedKey k, size_t) { return size_t(k.key % 11 - 70); }
+};
+}
+
+void tst_QHash::eraseWrappedCluster()
+{
+    QHash<WrappedKey, int> hash;
+    for (int i = 0; i < 320; ++i)
+        hash.insert({i}, i);
+    for (int i = 0; i < 320; i += 3)
+        QCOMPARE(hash.take({i}), i);
+    auto copy = hash;
+    for (int i = 0; i < 320; ++i) {
+        if (i % 3)
+            QCOMPARE(copy.take({i}), i);
+        else
+            copy.insert({i}, i);
+    }
+    for (int i = 0; i < 320; ++i) {
+        QCOMPARE(hash.contains({i}), i % 3 != 0);
+        QCOMPARE(copy.contains({i}), i % 3 == 0);
+    }
+}
+
 void tst_QHash::erase_edge_case()
 {
     QHashSeed::setDeterministicGlobalSeed();
@@ -726,6 +756,24 @@ QList<T> sorted(const QList<T> &list)
 
 void tst_QHash::keys()
 {
+    {
+        QHash<int, int> sparse;
+        sparse.reserve(8192);
+        for (int i = 0; i < 513; ++i)
+            sparse.insert(i, i * 17);
+        for (int i = 0; i < 513; i += 3)
+            sparse.remove(i);
+        const auto keys = sparse.keys();
+        const auto values = sparse.values();
+        QCOMPARE(keys.size(), sparse.size());
+        QCOMPARE(values.size(), sparse.size());
+        qsizetype i = 0;
+        for (auto it = sparse.cbegin(); it != sparse.cend(); ++it, ++i) {
+            QCOMPARE(keys.at(i), it.key());
+            QCOMPARE(values.at(i), it.value());
+        }
+    }
+
     {
         QHash<QString, int> hash;
         QVERIFY(hash.keys().isEmpty());
@@ -1008,6 +1056,17 @@ void tst_QHash::qhash()
 //copied from tst_QMap
 void tst_QHash::take()
 {
+    {
+        QHash<int, QString> h;
+        for (int i = 0; i < 1024; ++i)
+            h.insert(i, QString::number(i));
+        const auto copy = h;
+        QCOMPARE(h.take(-1), QString());
+        QVERIFY(h.isSharedWith(copy));
+        for (int i = 0; i < 1024; ++i)
+            QCOMPARE(h.value(i), QString::number(i));
+    }
+
     {
         QHash<int, QString> map;
         QCOMPARE(map.take(1), QString());

@@ -14,10 +14,6 @@ class QXcbEglContext : public QEGLPlatformContext
 {
 public:
     using QEGLPlatformContext::QEGLPlatformContext;
-    QXcbEglContext(const QSurfaceFormat &glFormat, QPlatformOpenGLContext *share, EGLDisplay display)
-        : QEGLPlatformContext(glFormat, share, display, nullptr)
-    {
-    }
 
     void swapBuffers(QPlatformSurface *surface) override
     {

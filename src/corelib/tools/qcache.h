@@ -96,14 +96,14 @@ class QCache
     qsizetype mx = 0;
     qsizetype total = 0;
 
-    void unlink(Node *n) noexcept(std::is_nothrow_destructible_v<Node>)
+    void unlink(typename Data::Bucket it) noexcept(std::is_nothrow_destructible_v<Node>)
     {
+        Node *n = it.node();
         Q_ASSERT(n->prev);
         Q_ASSERT(n->next);
         n->prev->next = n->next;
         n->next->prev = n->prev;
         total -= n->value.cost;
-        auto it = d.findBucket(n->key);
         d.erase(it);
     }
     T *relink(const Key &key) const noexcept
@@ -114,6 +114,12 @@ class QCache
         if (!n)
             return nullptr;
 
+        promote(n);
+        return n->value.t;
+    }
+
+    void promote(Node *n) const noexcept
+    {
         if (chain.next != n) {
             Q_ASSERT(n->prev);
             Q_ASSERT(n->next);
@@ -124,14 +130,13 @@ class QCache
             n->prev = &chain;
             chain.next = n;
         }
-        return n->value.t;
     }
 
     void trim(qsizetype m) noexcept(std::is_nothrow_destructible_v<Node>)
     {
         while (chain.prev != &chain && total > m) {
             Node *n = static_cast<Node *>(chain.prev);
-            unlink(n);
+            unlink(d.findBucket(n->key));
         }
     }
 
@@ -164,14 +169,7 @@ public:
     inline bool isEmpty() const noexcept { return !d.size; }
     inline QList<Key> keys() const
     {
-        QList<Key> k;
-        if (size()) {
-            k.reserve(size());
-            for (auto it = d.begin(); it != d.end(); ++it)
-                k << it.node()->key;
-        }
-        Q_ASSERT(k.size() == size());
-        return k;
+        return d.collect(&Node::key);
     }
 
     void clear() noexcept(std::is_nothrow_destructible_v<Node>)
@@ -189,14 +187,20 @@ public:
             delete object;
             return false;
         }
-        trim(mx - cost);
+        // At a growth boundary the current cost estimates how many more
+        // entries will fit. If at least four times the entries fit, skip
+        // one doubling and its LRU link repairs. Never grow on replacement
+        // or size the table directly from an unbounded cost budget.
+        if (Q_UNLIKELY(d.shouldGrow()) && d.size && total > 0 && total <= mx / 4
+                && !d.findNode(key)) {
+            d.rehash(4 * d.size);
+        }
         auto result = d.findOrInsert(key);
         Node *n = result.it.node();
         if (result.initialized) {
-            auto prevCost = n->value.cost;
-            result.it.node()->emplace(object, cost);
-            cost -= prevCost;
-            relink(key);
+            total -= n->value.cost;
+            n->emplace(object, cost);
+            promote(n);
         } else {
             Node::createInPlace(n, key, object, cost);
             n->prev = &chain;
@@ -204,6 +208,9 @@ public:
             chain.next->prev = n;
             chain.next = n;
         }
+        // Exclude the new MRU entry from total until eviction finishes.
+        // Replacing an entry must not evict others for its old cost.
+        trim(mx - cost);
         total += cost;
         return true;
     }
@@ -224,26 +231,25 @@ public:
     {
         if (isEmpty())
             return false;
-        Node *n = d.findNode(key);
-        if (!n) {
+        auto it = d.findBucket(key);
+        if (it.isUnused())
             return false;
-        } else {
-            unlink(n);
-            return true;
-        }
+        unlink(it);
+        return true;
     }
 
     T *take(const Key &key) noexcept(std::is_nothrow_destructible_v<Key>)
     {
         if (isEmpty())
             return nullptr;
-        Node *n = d.findNode(key);
-        if (!n)
+        auto it = d.findBucket(key);
+        if (it.isUnused())
             return nullptr;
 
+        Node *n = it.node();
         T *t = n->value.t;
         n->value.t = nullptr;
-        unlink(n);
+        unlink(it);
         return t;
     }
 

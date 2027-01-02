@@ -10894,6 +10894,8 @@ bool QRhiResourceUpdateBatch::hasOptimalCapacity() const
 void QRhiResourceUpdateBatch::updateDynamicBuffer(QRhiBuffer *buf, quint32 offset, quint32 size, const void *data)
 {
     if (size > 0) {
+        if (size > QRhiBufferDataPrivate::SMALL_DATA_SIZE)
+            d->checkBufferCapacity = true;
         const int idx = d->activeBufferOpCount++;
         const int opListSize = d->bufferOps.size();
         if (idx < opListSize)
@@ -10915,6 +10917,8 @@ void QRhiResourceUpdateBatch::updateDynamicBuffer(QRhiBuffer *buf, quint32 offse
 void QRhiResourceUpdateBatch::updateDynamicBuffer(QRhiBuffer *buf, quint32 offset, QByteArray data)
 {
     if (!data.isEmpty()) {
+        if (data.size() > QRhiBufferDataPrivate::SMALL_DATA_SIZE)
+            d->checkBufferCapacity = true;
         const int idx = d->activeBufferOpCount++;
         const int opListSize = d->bufferOps.size();
         if (idx < opListSize)
@@ -10945,6 +10949,8 @@ void QRhiResourceUpdateBatch::updateDynamicBuffer(QRhiBuffer *buf, quint32 offse
 void QRhiResourceUpdateBatch::uploadStaticBuffer(QRhiBuffer *buf, quint32 offset, quint32 size, const void *data)
 {
     if (size > 0) {
+        if (size > QRhiBufferDataPrivate::SMALL_DATA_SIZE)
+            d->checkBufferCapacity = true;
         const int idx = d->activeBufferOpCount++;
         if (idx < d->bufferOps.size())
             QRhiResourceUpdateBatchPrivate::BufferOp::changeToStaticUpload(&d->bufferOps[idx], buf, offset, size, data);
@@ -10965,6 +10971,8 @@ void QRhiResourceUpdateBatch::uploadStaticBuffer(QRhiBuffer *buf, quint32 offset
 void QRhiResourceUpdateBatch::uploadStaticBuffer(QRhiBuffer *buf, quint32 offset, QByteArray data)
 {
     if (!data.isEmpty()) {
+        if (data.size() > QRhiBufferDataPrivate::SMALL_DATA_SIZE)
+            d->checkBufferCapacity = true;
         const int idx = d->activeBufferOpCount++;
         if (idx < d->bufferOps.size())
             QRhiResourceUpdateBatchPrivate::BufferOp::changeToStaticUpload(&d->bufferOps[idx], buf, offset, std::move(data));
@@ -10982,6 +10990,8 @@ void QRhiResourceUpdateBatch::uploadStaticBuffer(QRhiBuffer *buf, quint32 offset
 void QRhiResourceUpdateBatch::uploadStaticBuffer(QRhiBuffer *buf, const void *data)
 {
     if (buf->size() > 0) {
+        if (buf->size() > QRhiBufferDataPrivate::SMALL_DATA_SIZE)
+            d->checkBufferCapacity = true;
         const int idx = d->activeBufferOpCount++;
         if (idx < d->bufferOps.size())
             QRhiResourceUpdateBatchPrivate::BufferOp::changeToStaticUpload(&d->bufferOps[idx], buf, 0, 0, data);
@@ -11004,6 +11014,8 @@ void QRhiResourceUpdateBatch::uploadStaticBuffer(QRhiBuffer *buf, const void *da
 void QRhiResourceUpdateBatch::uploadStaticBuffer(QRhiBuffer *buf, QByteArray data)
 {
     if (buf->size() > 0 && quint32(data.size()) == buf->size()) {
+        if (data.size() > QRhiBufferDataPrivate::SMALL_DATA_SIZE)
+            d->checkBufferCapacity = true;
         const int idx = d->activeBufferOpCount++;
         if (idx < d->bufferOps.size())
             QRhiResourceUpdateBatchPrivate::BufferOp::changeToStaticUpload(&d->bufferOps[idx], buf, 0, std::move(data));
@@ -11475,58 +11487,51 @@ QRhiResourceUpdateBatch *QRhi::nextResourceUpdateBatch()
     // there is no reuse of the alloc. This is mitigated by the 'choose the one
     // afer the last picked one' logic when handing out batches.
 
-    auto nextFreeBatch = [this]() -> QRhiResourceUpdateBatch * {
-        auto isFree = [this](int i) -> QRhiResourceUpdateBatch * {
-            const quint64 mask = 1ULL << quint64(i);
-            if (!(d->resUpdPoolMap & mask)) {
-                d->resUpdPoolMap |= mask;
-                QRhiResourceUpdateBatch *u = d->resUpdPool[i];
-                QRhiResourceUpdateBatchPrivate::get(u)->poolIndex = i;
-                d->lastResUpdIdx = i;
-                return u;
-            }
-            return nullptr;
-        };
-        const int poolSize = d->resUpdPool.size();
-        for (int i = d->lastResUpdIdx + 1; i < poolSize; ++i) {
-            if (QRhiResourceUpdateBatch *u = isFree(i))
-                return u;
-        }
-        for (int i = 0; i <= d->lastResUpdIdx; ++i) {
-            if (QRhiResourceUpdateBatch *u = isFree(i))
-                return u;
-        }
-        return nullptr;
-    };
-
-    QRhiResourceUpdateBatch *u = nextFreeBatch();
-    if (!u) {
-        const int oldSize = d->resUpdPool.size();
-        // 4, 8, 12, ..., up to 64
-        const int newSize = oldSize + qMin(4, qMax(0, 64 - oldSize));
-        d->resUpdPool.resize(newSize);
-        for (int i = oldSize; i < newSize; ++i)
-            d->resUpdPool[i] = new QRhiResourceUpdateBatch(d);
-        u = nextFreeBatch();
-        if (!u)
+    const int size = d->resUpdPool.size();
+    const quint64 used = d->resUpdPoolMap;
+    const quint64 available = ~used & (size == 64 ? ~quint64(0) : (quint64(1) << size) - 1);
+    int index;
+    if (available) {
+        // Mask off positions through the last pick, then wrap if necessary.
+        const quint64 later = available & (~quint64(0) << ((d->lastResUpdIdx + 1) & 63));
+        index = qCountTrailingZeroBits(later ? later : available);
+    } else {
+        if (size == 64) {
             qWarning("Resource update batch pool exhausted (max is 64)");
+            return nullptr;
+        }
+        index = size;
+        for (int i = 0; i < 4; ++i)
+            d->resUpdPool.append(new QRhiResourceUpdateBatch(d));
     }
 
-    return u;
+    auto *batch = d->resUpdPool[index];
+    d->resUpdPoolMap = used | (quint64(1) << index);
+    QRhiResourceUpdateBatchPrivate::get(batch)->poolIndex = index;
+    d->lastResUpdIdx = index;
+    return batch;
 }
 
 void QRhiResourceUpdateBatchPrivate::free()
 {
     Q_ASSERT(poolIndex >= 0 && rhi->resUpdPool[poolIndex] == q);
 
-    quint32 bufferDataTotal = 0;
-    quint32 bufferLargeAllocTotal = 0;
-    for (const BufferOp &op : std::as_const(bufferOps)) {
-        bufferDataTotal += op.data.size();
-        bufferLargeAllocTotal += op.data.largeAlloc(); // alloc when > 1 KB
+    constexpr quint64 retentionLimit = 1024 * 1024;
+    quint64 bufferLargeAllocTotal = 0;
+    const bool logging = QRHI_LOG_RUB().isDebugEnabled();
+    if (checkBufferCapacity || logging) {
+        for (const BufferOp &op : std::as_const(bufferOps)) {
+            bufferLargeAllocTotal += op.data.largeAlloc();
+            if (!logging && bufferLargeAllocTotal > retentionLimit)
+                break;
+        }
+        checkBufferCapacity = false;
     }
 
-    if (QRHI_LOG_RUB().isDebugEnabled()) {
+    if (logging) {
+        quint64 bufferDataTotal = 0;
+        for (const BufferOp &op : std::as_const(bufferOps))
+            bufferDataTotal += op.data.size();
         qDebug() << "[rub] release to pool upd.batch #" << poolIndex
                 << "/ bufferOps active" << activeBufferOpCount
                 << "of" << bufferOps.count()
@@ -11559,12 +11564,15 @@ void QRhiResourceUpdateBatchPrivate::free()
     // used up by buffer data just to help future reuse. For simplicity, if
     // there is more than 1 MB data -> clear. Applications with frequent, huge
     // buffer updates probably have other bottlenecks anyway.
-    if (bufferLargeAllocTotal > 1024 * 1024)
+    if (bufferLargeAllocTotal > retentionLimit)
         bufferOps.clear();
 }
 
 void QRhiResourceUpdateBatchPrivate::merge(QRhiResourceUpdateBatchPrivate *other)
 {
+    // Move assignment swaps backing stores, so either batch may grow.
+    if (other->activeBufferOpCount)
+        checkBufferCapacity = other->checkBufferCapacity = true;
     int combinedSize = activeBufferOpCount + other->activeBufferOpCount;
     if (bufferOps.size() < combinedSize)
         bufferOps.resize(combinedSize);

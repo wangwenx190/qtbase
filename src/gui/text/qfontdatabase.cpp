@@ -363,6 +363,12 @@ QtFontFamily *QFontDatabasePrivate::family(const QString &f, FamilyRequestFlags 
         fam = families[pos];
     }
 
+    if (!fam && (flags & EnsurePopulated) && !f.isEmpty()) {
+        auto *platform = QGuiApplicationPrivate::platformIntegration()->fontDatabase();
+        if (platform->populateAdditionalFontFamilies())
+            fam = family(f, RequestFamily);
+    }
+
     if (fam && (flags & EnsurePopulated)) {
         if (!fam->ensurePopulated())
             return nullptr;
@@ -608,6 +614,13 @@ void qt_registerFontFamily(const QString &familyName)
     QFontDatabasePrivate::instance()->family(familyName, QFontDatabasePrivate::EnsureCreated);
 }
 
+QString qt_registerFontFamily(const QString &familyName, const QString &foundryName)
+{
+    auto *family = QFontDatabasePrivate::instance()->family(familyName,
+                                                           QFontDatabasePrivate::EnsureCreated);
+    return family->foundry(foundryName, true)->name;
+}
+
 void qt_registerAliasToFontFamily(const QString &familyName, const QString &alias)
 {
     if (alias.isEmpty())
@@ -667,7 +680,7 @@ QStringList QPlatformFontDatabase::fallbacksForFamily(const QString &family,
     if (writingSystem >= QFontDatabase::WritingSystemsCount)
         writingSystem = QFontDatabase::Any;
 
-    auto *db = QFontDatabasePrivate::instance();
+    auto *db = QFontDatabasePrivate::ensureFontDatabase(true);
     for (int i = 0;
          i < db->count && preferredFallbacks.size() < QFontEngineMulti::maximumEngineCount() - 1;
          ++i) {
@@ -726,19 +739,33 @@ QStringList QPlatformFontDatabase::fallbacksForFamily(const QString &family,
 static QStringList fallbacksForFamily(const QString &family,
                                       QFont::Style style,
                                       QFont::StyleHint styleHint,
-                                      QFontDatabasePrivate::ExtendedScript script)
+                                      QFontDatabasePrivate::ExtendedScript script,
+                                      bool lastResort = false)
 {
     QMutexLocker locker(fontDatabaseMutex());
     auto *db = QFontDatabasePrivate::ensureFontDatabase();
+    auto *platform = QGuiApplicationPrivate::platformIntegration()->fontDatabase();
+    if (lastResort && !platform->hasDeferredFontFallbacks())
+        return {};
 
-    const QtFontFallbacksCacheKey cacheKey = { family, style, styleHint, script };
+    const QtFontFallbacksCacheKey cacheKey = { family, style, styleHint, script, lastResort };
 
     if (const QStringList *fallbacks = db->fallbacksCache.object(cacheKey))
         return *fallbacks;
 
-    // make sure that the db has all fallback families
-    QStringList userFallbacks = db->applicationFallbackFontFamilies(script == QFontDatabasePrivate::Script_Latin ? QFontDatabasePrivate::Script_Common : script);
-    QStringList retList = userFallbacks + QGuiApplicationPrivate::platformIntegration()->fontDatabase()->fallbacksForFamily(family,style,styleHint,script);
+    QStringList genericFallbacks;
+    if (lastResort) {
+        // This populates the exhaustive family list. Some preferred names may
+        // only be available after the compatibility aliases have been loaded.
+        genericFallbacks = platform->QPlatformFontDatabase::fallbacksForFamily(
+                family, style, styleHint, script);
+    }
+
+    QStringList retList = db->applicationFallbackFontFamilies(
+            script == QFontDatabasePrivate::Script_Latin ? QFontDatabasePrivate::Script_Common
+                                                        : script);
+    retList += platform->fallbacksForFamily(family, style, styleHint, script);
+    retList += genericFallbacks;
 
     QStringList::iterator i;
     for (i = retList.begin(); i != retList.end(); ++i) {
@@ -764,6 +791,13 @@ QStringList qt_fallbacksForFamily(const QString &family, QFont::Style style, QFo
 {
     QMutexLocker locker(fontDatabaseMutex());
     return fallbacksForFamily(family, style, styleHint, script);
+}
+
+QStringList qt_lastResortFontFallbacks(const QString &family, QFont::Style style,
+                                      QFont::StyleHint styleHint,
+                                      QFontDatabasePrivate::ExtendedScript script)
+{
+    return fallbacksForFamily(family, style, styleHint, script, true);
 }
 
 QFontEngine *QFontDatabasePrivate::loadSingleEngine(int script,
@@ -858,20 +892,8 @@ QFontEngine *QFontDatabasePrivate::loadEngine(int script, const QFontDef &reques
         QPlatformFontDatabase *pfdb = QGuiApplicationPrivate::platformIntegration()->fontDatabase();
         QFontEngineMulti *pfMultiEngine = pfdb->fontEngineMulti(engine,
                                                                 QFontDatabasePrivate::ExtendedScript(script));
-        if (!request.fallBackFamilies.isEmpty()) {
-            QStringList fallbacks = request.fallBackFamilies;
-
-            QFont::StyleHint styleHint = QFont::StyleHint(request.styleHint);
-            if (styleHint == QFont::AnyStyle && request.fixedPitch)
-                styleHint = QFont::TypeWriter;
-
-            fallbacks += fallbacksForFamily(family->name,
-                                            QFont::Style(style->key.style),
-                                            styleHint,
-                                            QFontDatabasePrivate::ExtendedScript(script));
-
-            pfMultiEngine->setFallbackFamiliesList(fallbacks);
-        }
+        if (!request.fallBackFamilies.isEmpty())
+            pfMultiEngine->setPreferredFallbackFamilies(request.fallBackFamilies);
         engine = pfMultiEngine;
 
         // Cache Multi font engine as well in case we got the single
@@ -1085,7 +1107,8 @@ static bool matchFamilyName(const QString &familyName, QtFontFamily *f)
     Tries to find the best match for a given request and family/foundry
 */
 int QFontDatabasePrivate::match(int script, const QFontDef &request, const QString &family_name,
-                     const QString &foundry_name, QtFontDesc *desc, const QList<int> &blacklistedFamilies,
+                     const QString &foundry_name, QtFontDesc *desc,
+                     const QList<QtFontFamily *> &blacklistedFamilies,
                      unsigned int *resultingScore)
 {
     int result = -1;
@@ -1127,12 +1150,10 @@ int QFontDatabasePrivate::match(int script, const QFontDef &request, const QStri
 
     auto *db = QFontDatabasePrivate::instance();
     for (int x = 0; x < db->count; ++x) {
-        if (blacklistedFamilies.contains(x))
-            continue;
         QtFontDesc test;
         test.family = db->families[x];
 
-        if (!matchFamilyName(family_name, test.family))
+        if (blacklistedFamilies.contains(test.family) || !matchFamilyName(family_name, test.family))
             continue;
         if (!test.family->ensurePopulated())
             continue;
@@ -1398,13 +1419,11 @@ QString QFontDatabase::styleString(const QFontInfo &fontInfo)
     Initializes the font database if necessary and returns its
     pointer. Mutex lock must be held when calling this function.
 */
-QFontDatabasePrivate *QFontDatabasePrivate::ensureFontDatabase()
+QFontDatabasePrivate *QFontDatabasePrivate::ensureFontDatabase(bool completeFamilyList)
 {
     auto *d = QFontDatabasePrivate::instance();
     if (!d->populated) {
-        // The font database may have been partially populated, but to ensure
-        // we can answer queries for any platform- or user-provided family we
-        // need to fully populate it now.
+        // Register the platform's initial families and application fonts.
         qCDebug(lcFontDb) << "Populating font database";
 
         if (Q_UNLIKELY(qGuiApp == nullptr || QGuiApplicationPrivate::platformIntegration() == nullptr))
@@ -1424,6 +1443,8 @@ QFontDatabasePrivate *QFontDatabasePrivate::ensureFontDatabase()
         // is whether we've done our part in ensuring a filled font database.
         d->populated = true;
     }
+    if (completeFamilyList)
+        QGuiApplicationPrivate::platformIntegration()->fontDatabase()->populateAdditionalFontFamilies();
     return d;
 }
 
@@ -1437,7 +1458,7 @@ QFontDatabasePrivate *QFontDatabasePrivate::ensureFontDatabase()
 QList<QFontDatabase::WritingSystem> QFontDatabase::writingSystems()
 {
     QMutexLocker locker(fontDatabaseMutex());
-    QFontDatabasePrivate *d = QFontDatabasePrivate::ensureFontDatabase();
+    QFontDatabasePrivate *d = QFontDatabasePrivate::ensureFontDatabase(true);
 
     quint64 writingSystemsFound = 0;
     static_assert(WritingSystemsCount < 64);
@@ -1509,7 +1530,7 @@ QList<QFontDatabase::WritingSystem> QFontDatabase::writingSystems(const QString 
 QStringList QFontDatabase::families(WritingSystem writingSystem)
 {
     QMutexLocker locker(fontDatabaseMutex());
-    QFontDatabasePrivate *d = QFontDatabasePrivate::ensureFontDatabase();
+    QFontDatabasePrivate *d = QFontDatabasePrivate::ensureFontDatabase(true);
 
     QStringList flist;
     for (int i = 0; i < d->count; i++) {
@@ -1522,7 +1543,7 @@ QStringList QFontDatabase::families(WritingSystem writingSystem)
             if (f->writingSystems[writingSystem] != QtFontFamily::Supported)
                 continue;
         }
-        if (!f->populated || f->count == 1) {
+        if (f->count <= 1) {
             flist.append(f->name);
         } else {
             for (int j = 0; j < f->count; j++) {
@@ -1987,20 +2008,19 @@ bool QFontDatabase::hasFamily(const QString &family)
 {
     QString parsedFamily, foundry;
     parseFontName(family, foundry, parsedFamily);
-    const QString familyAlias = QFontDatabasePrivate::resolveFontFamilyAlias(parsedFamily);
 
     QMutexLocker locker(fontDatabaseMutex());
     QFontDatabasePrivate *d = QFontDatabasePrivate::ensureFontDatabase();
 
-    for (int i = 0; i < d->count; i++) {
-        QtFontFamily *f = d->families[i];
-        if (f->populated && f->count == 0)
-            continue;
-        if (familyAlias.compare(f->name, Qt::CaseInsensitive) == 0)
-            return true;
-    }
-
-    return false;
+    const auto containsFamily = [&] {
+        const QString alias = QFontDatabasePrivate::resolveFontFamilyAlias(parsedFamily);
+        const QtFontFamily *f = d->family(alias, QFontDatabasePrivate::RequestFamily);
+        return f && (!f->populated || f->count != 0);
+    };
+    if (containsFamily())
+        return true;
+    auto *platform = QGuiApplicationPrivate::platformIntegration()->fontDatabase();
+    return !parsedFamily.isEmpty() && platform->populateAdditionalFontFamilies() && containsFamily();
 }
 
 
@@ -2685,7 +2705,7 @@ QStringList QFontDatabase::applicationEmojiFontFamilies()
 */
 QFontEngine *QFontDatabasePrivate::findFont(const QFontDef &req,
                                             int script,
-                                            bool preferScriptOverFamily)
+                                            FontMatchMode mode)
 {
     QMutexLocker locker(fontDatabaseMutex());
     ensureFontDatabase();
@@ -2731,8 +2751,12 @@ QFontEngine *QFontDatabasePrivate::findFont(const QFontDef &req,
     QString family_name, foundry_name;
     const QString requestFamily = request.families.at(0);
     parseFontName(requestFamily, foundry_name, family_name);
+    const bool candidateOnly = mode == FallbackCandidate || mode == ExplicitFallbackCandidate;
+    if (candidateOnly && family_name.isEmpty())
+        return nullptr;
     QtFontDesc desc;
-    QList<int> blackListed;
+    // Completing the family list during fallback can shift sorted indices.
+    QList<QtFontFamily *> blackListed;
     unsigned int score = UINT_MAX;
 
     // 1.
@@ -2746,16 +2770,20 @@ QFontEngine *QFontDatabasePrivate::findFont(const QFontDef &req,
     // font over a non-color font in this case.
     qCDebug(lcFontMatch, "Family name match pass: Looking for family name '%s'%s", qPrintable(family_name),
             script == QFontDatabasePrivate::Script_Emoji ? " (color font required)" : "");
-    int index = match(multi && script != QFontDatabasePrivate::Script_Emoji ? QChar::Script_Common : script, request, family_name, foundry_name, &desc, blackListed, &score);
+    const int lookupScript = multi && script != QFontDatabasePrivate::Script_Emoji
+            ? int(QChar::Script_Common) : script;
+    int index = match(lookupScript, request, family_name, foundry_name, &desc, blackListed, &score);
 
     // 2.
     // If no font was found or it was not a perfect match, we let the database populate family
     // aliases and try again.
-    if (score > 0 && QGuiApplicationPrivate::platformIntegration()->fontDatabase()->populateFamilyAliases(family_name)) {
-        qCDebug(lcFontMatch, "Alias match pass: Imperfect result and aliases populated, so trying again%s",
-                script == QFontDatabasePrivate::Script_Emoji ? " (color font required)" : "");
-        // We populated family aliases (e.g. localized families), so try again
-        index = match(multi && script != QFontDatabasePrivate::Script_Emoji ? QChar::Script_Common : script, request, family_name, foundry_name, &desc, blackListed);
+    auto *platform = QGuiApplicationPrivate::platformIntegration()->fontDatabase();
+    if (mode != FallbackCandidate) {
+        const bool retry = family_name.isEmpty()
+                ? index < 0 && platform->populateAdditionalFontFamilies()
+                : score > 0 && platform->populateFamilyAliases(family_name);
+        if (retry)
+            index = match(lookupScript, request, family_name, foundry_name, &desc, blackListed);
     }
 
     // 3.
@@ -2763,7 +2791,7 @@ QFontEngine *QFontDatabasePrivate::findFont(const QFontDef &req,
     // not support the script.
     //
     // (we do this at the end to prefer foundries that support the script if they exist)
-    if (index < 0 && !multi && !preferScriptOverFamily) {
+    if (index < 0 && !multi && mode == PreferFamily) {
         qCDebug(lcFontMatch, "NoFontMerging pass: Font not found with requested script, but we try to load it anyway");
         index = match(QChar::Script_Common, request, family_name, foundry_name, &desc, blackListed);
     }
@@ -2782,7 +2810,7 @@ QFontEngine *QFontDatabasePrivate::findFont(const QFontDef &req,
         } else {
             qCDebug(lcFontMatch, "Failed to create font engine for font '%s'. Blacklisting %d",
                     qPrintable(desc.family->name), index);
-            blackListed.append(index);
+            blackListed.append(desc.family);
         }
     } else {
         qCDebug(lcFontMatch, "  NO MATCH FOUND\n");
@@ -2792,7 +2820,7 @@ QFontEngine *QFontDatabasePrivate::findFont(const QFontDef &req,
     // If no font matching the script + family exists, we go via the fallback mechanism. This
     // happens when the family does not exist or if we want a color font and the requested font
     // is not.
-    if (!engine) {
+    if (!engine && !candidateOnly) {
         if (!requestFamily.isEmpty()) {
             qCDebug(lcFontMatch, "Fallbacks pass: Looking for a fallback matching script %d", script);
             QFont::StyleHint styleHint = QFont::StyleHint(request.styleHint);
@@ -2804,20 +2832,17 @@ QFontEngine *QFontDatabasePrivate::findFont(const QFontDef &req,
                                                        QFont::Style(request.style),
                                                        styleHint,
                                                        QFontDatabasePrivate::ExtendedScript(script));
-            if (script > QChar::Script_Common)
-                fallbacks += QString(); // Find the first font matching the specified script.
-
-            auto findMatchingFallback = [&fallbacks,
-                                         &index,
+            auto findMatchingFallback = [&index,
                                          &multi,
                                          &fontCache,
                                          &blackListed,
-                                         &request](int lookupScript, int cacheScript) {
+                                         &request](const QStringList &candidates, int lookupScript,
+                                                   int cacheScript) {
                 QFontEngine *engine = nullptr;
-                for (int i = 0; !engine && i < fallbacks.size(); i++) {
+                for (int i = 0; !engine && i < candidates.size(); i++) {
                     QFontDef def = request;
 
-                    def.families = QStringList(fallbacks.at(i));
+                    def.families = QStringList(candidates.at(i));
                     QFontCache::Key key(def, cacheScript, multi ? 1 : 0);
                     engine = fontCache->findEngine(key);
                     if (!engine) {
@@ -2845,7 +2870,7 @@ QFontEngine *QFontDatabasePrivate::findFont(const QFontDef &req,
                                 } else {
                                     qCDebug(lcFontMatch, "Failed to create font engine for fallback %d (%s). Blacklisting %d",
                                             i, qPrintable(desc.family->name), index);
-                                    blackListed.append(index);
+                                    blackListed.append(desc.family);
                                 }
                             }
                         } while (index >= 0 && !engine);
@@ -2855,10 +2880,16 @@ QFontEngine *QFontDatabasePrivate::findFont(const QFontDef &req,
                 return engine;
             };
 
-            engine = findMatchingFallback(multi && script != QFontDatabasePrivate::Script_Emoji
-                                          ? QChar::Script_Common
-                                          : script,
-                                          script);
+            engine = findMatchingFallback(fallbacks, lookupScript, script);
+            if (!engine) {
+                QStringList remaining = fallbacksForFamily(requestFamily, QFont::Style(request.style),
+                        styleHint, QFontDatabasePrivate::ExtendedScript(script), true);
+                remaining.removeIf([&](const QString &name) { return fallbacks.contains(name); });
+                if (script > QChar::Script_Common)
+                    remaining += QString(); // Find the first font matching the script.
+                engine = findMatchingFallback(remaining, lookupScript, script);
+                fallbacks += remaining;
+            }
 
             // If we are looking for a color font and there are no color fonts on the system,
             // we will end up here, for one final pass. This is a rare occurrence so we accept
@@ -2870,7 +2901,7 @@ QFontEngine *QFontDatabasePrivate::findFont(const QFontDef &req,
                 // actual requested font is available as a non-color font.
                 if (!requestFamily.isEmpty())
                     fallbacks.prepend(requestFamily);
-                engine = findMatchingFallback(QChar::Script_Common, script);
+                engine = findMatchingFallback(fallbacks, QChar::Script_Common, script);
             }
         }
 

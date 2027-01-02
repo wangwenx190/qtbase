@@ -1,0 +1,15 @@
+{
+    "Id": "lcms2",
+    "Name": "Little CMS",
+    "QDocModule": "qtgui",
+    "Description": "ICC color management engine.",
+    "QtUsage": "Used for ICC color transformations in Qt Gui.",
+    "Homepage": "https://github.com/mm2/Little-CMS",
+    "Version": "2.20",
+    "DownloadLocation": "https://github.com/mm2/Little-CMS/tree/ca6b3aeeda0830ec9d701e8f121aaa1d031ac7d3",
+    "PURL": "pkg:github/mm2/Little-CMS@ca6b3aeeda0830ec9d701e8f121aaa1d031ac7d3",
+    "License": "MIT License",
+    "LicenseId": "MIT",
+    "LicenseFile": "LICENSE",
+    "Copyright": "Copyright (c) 2023 Marti Maria Saguer"
+}

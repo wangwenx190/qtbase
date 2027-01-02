@@ -187,10 +187,11 @@ bool q_reduceConfigAttributes(QList<EGLint> *configAttributes)
     return false;
 }
 
-QEglConfigChooser::QEglConfigChooser(EGLDisplay display)
+QEglConfigChooser::QEglConfigChooser(EGLDisplay display, const QEglApi &egl)
     : m_display(display)
     , m_surfaceType(EGL_WINDOW_BIT)
     , m_ignore(false)
+    , m_egl(egl)
     , m_confAttrRed(0)
     , m_confAttrGreen(0)
     , m_confAttrBlue(0)
@@ -204,6 +205,7 @@ QEglConfigChooser::~QEglConfigChooser()
 
 EGLConfig QEglConfigChooser::chooseConfig()
 {
+    const auto &egl = m_egl;
     QList<EGLint> configureAttributes = q_createConfigAttributesFromFormat(m_format);
     configureAttributes.append(EGL_SURFACE_TYPE);
     configureAttributes.append(surfaceType());
@@ -218,7 +220,7 @@ EGLConfig QEglConfigChooser::chooseConfig()
     case QSurfaceFormat::DefaultRenderableType: {
 #ifndef QT_NO_OPENGL
         // NVIDIA EGL only provides desktop GL for development purposes, and recommends against using it.
-        const char *vendor = eglQueryString(display(), EGL_VENDOR);
+        const char *vendor = egl.eglQueryString(display(), EGL_VENDOR);
         if (QOpenGLContext::openGLModuleType() == QOpenGLContext::LibGL && (!vendor || !strstr(vendor, "NVIDIA")))
             configureAttributes.append(EGL_OPENGL_BIT);
         else
@@ -241,7 +243,8 @@ EGLConfig QEglConfigChooser::chooseConfig()
         break;
     }
     if (needsES2Plus) {
-        if (m_format.majorVersion() >= 3 && q_hasEglExtension(display(), "EGL_KHR_create_context"))
+        if (m_format.majorVersion() >= 3
+            && q_hasEglExtension(display(), "EGL_KHR_create_context", egl))
             configureAttributes.append(EGL_OPENGL_ES3_BIT_KHR);
         else
             configureAttributes.append(EGL_OPENGL_ES2_BIT);
@@ -252,7 +255,7 @@ EGLConfig QEglConfigChooser::chooseConfig()
     do {
         // Get the number of matching configurations for this set of properties.
         EGLint matching = 0;
-        if (!eglChooseConfig(display(), configureAttributes.constData(), nullptr, 0, &matching) || !matching)
+        if (!egl.eglChooseConfig(display(), configureAttributes.constData(), nullptr, 0, &matching) || !matching)
             continue;
 
         // Fetch all of the matching configurations and find the
@@ -267,8 +270,8 @@ EGLConfig QEglConfigChooser::chooseConfig()
         m_confAttrAlpha = i == -1 ? 0 : configureAttributes.at(i+1);
 
         QList<EGLConfig> configs(matching);
-        eglChooseConfig(display(), configureAttributes.constData(), configs.data(),
-                        EGLint(configs.size()), &matching);
+        egl.eglChooseConfig(display(), configureAttributes.constData(), configs.data(),
+                            EGLint(configs.size()), &matching);
         if (!cfg && matching > 0)
             cfg = configs.first();
 
@@ -292,6 +295,7 @@ EGLConfig QEglConfigChooser::chooseConfig()
 
 bool QEglConfigChooser::filterConfig(EGLConfig config) const
 {
+    const auto &egl = m_egl;
     // If we are fine with the highest depth (e.g. RGB888 configs) even when something
     // smaller (565) was explicitly requested, do nothing.
     if (m_ignore)
@@ -304,21 +308,22 @@ bool QEglConfigChooser::filterConfig(EGLConfig config) const
 
     // Compare only if a size was given. Otherwise just accept.
     if (m_confAttrRed)
-        eglGetConfigAttrib(display(), config, EGL_RED_SIZE, &red);
+        egl.eglGetConfigAttrib(display(), config, EGL_RED_SIZE, &red);
     if (m_confAttrGreen)
-        eglGetConfigAttrib(display(), config, EGL_GREEN_SIZE, &green);
+        egl.eglGetConfigAttrib(display(), config, EGL_GREEN_SIZE, &green);
     if (m_confAttrBlue)
-        eglGetConfigAttrib(display(), config, EGL_BLUE_SIZE, &blue);
+        egl.eglGetConfigAttrib(display(), config, EGL_BLUE_SIZE, &blue);
     if (m_confAttrAlpha)
-        eglGetConfigAttrib(display(), config, EGL_ALPHA_SIZE, &alpha);
+        egl.eglGetConfigAttrib(display(), config, EGL_ALPHA_SIZE, &alpha);
 
     return red == m_confAttrRed && green == m_confAttrGreen
            && blue == m_confAttrBlue && alpha == m_confAttrAlpha;
 }
 
-EGLConfig q_configFromGLFormat(EGLDisplay display, const QSurfaceFormat &format, bool highestPixelFormat, int surfaceType)
+EGLConfig q_configFromGLFormat(EGLDisplay display, const QSurfaceFormat &format,
+                               bool highestPixelFormat, int surfaceType, const QEglApi &egl)
 {
-    QEglConfigChooser chooser(display);
+    QEglConfigChooser chooser(display, egl);
     chooser.setSurfaceFormat(format);
     chooser.setSurfaceType(surfaceType);
     chooser.setIgnoreColorChannels(highestPixelFormat);
@@ -326,7 +331,8 @@ EGLConfig q_configFromGLFormat(EGLDisplay display, const QSurfaceFormat &format,
     return chooser.chooseConfig();
 }
 
-QSurfaceFormat q_glFormatFromConfig(EGLDisplay display, const EGLConfig config, const QSurfaceFormat &referenceFormat)
+QSurfaceFormat q_glFormatFromConfig(EGLDisplay display, EGLConfig config,
+                                  const QSurfaceFormat &referenceFormat, const QEglApi &egl)
 {
     QSurfaceFormat format;
     EGLint redSize     = 0;
@@ -338,14 +344,14 @@ QSurfaceFormat q_glFormatFromConfig(EGLDisplay display, const EGLConfig config, 
     EGLint sampleCount = 0;
     EGLint renderableType = 0;
 
-    eglGetConfigAttrib(display, config, EGL_RED_SIZE,     &redSize);
-    eglGetConfigAttrib(display, config, EGL_GREEN_SIZE,   &greenSize);
-    eglGetConfigAttrib(display, config, EGL_BLUE_SIZE,    &blueSize);
-    eglGetConfigAttrib(display, config, EGL_ALPHA_SIZE,   &alphaSize);
-    eglGetConfigAttrib(display, config, EGL_DEPTH_SIZE,   &depthSize);
-    eglGetConfigAttrib(display, config, EGL_STENCIL_SIZE, &stencilSize);
-    eglGetConfigAttrib(display, config, EGL_SAMPLES,      &sampleCount);
-    eglGetConfigAttrib(display, config, EGL_RENDERABLE_TYPE, &renderableType);
+    egl.eglGetConfigAttrib(display, config, EGL_RED_SIZE,     &redSize);
+    egl.eglGetConfigAttrib(display, config, EGL_GREEN_SIZE,   &greenSize);
+    egl.eglGetConfigAttrib(display, config, EGL_BLUE_SIZE,    &blueSize);
+    egl.eglGetConfigAttrib(display, config, EGL_ALPHA_SIZE,   &alphaSize);
+    egl.eglGetConfigAttrib(display, config, EGL_DEPTH_SIZE,   &depthSize);
+    egl.eglGetConfigAttrib(display, config, EGL_STENCIL_SIZE, &stencilSize);
+    egl.eglGetConfigAttrib(display, config, EGL_SAMPLES,      &sampleCount);
+    egl.eglGetConfigAttrib(display, config, EGL_RENDERABLE_TYPE, &renderableType);
 
     if (referenceFormat.renderableType() == QSurfaceFormat::OpenVG && (renderableType & EGL_OPENVG_BIT))
         format.setRenderableType(QSurfaceFormat::OpenVG);
@@ -356,7 +362,7 @@ QSurfaceFormat q_glFormatFromConfig(EGLDisplay display, const EGLConfig config, 
     else if (referenceFormat.renderableType() == QSurfaceFormat::DefaultRenderableType
 #ifndef QT_NO_OPENGL
              && QOpenGLContext::openGLModuleType() == QOpenGLContext::LibGL
-             && !strstr(eglQueryString(display, EGL_VENDOR), "NVIDIA")
+             && !QByteArrayView(egl.eglQueryString(display, EGL_VENDOR)).contains("NVIDIA")
 #endif
              && (renderableType & EGL_OPENGL_BIT))
         format.setRenderableType(QSurfaceFormat::OpenGL);
@@ -377,17 +383,15 @@ QSurfaceFormat q_glFormatFromConfig(EGLDisplay display, const EGLConfig config, 
     // Clear the EGL error state because some of the above may
     // have errored out because the attribute is not applicable
     // to the surface type.  Such errors don't matter.
-    eglGetError();
+    egl.eglGetError();
 
     return format;
 }
 
-bool q_hasEglExtension(EGLDisplay display, const char* extensionName)
+bool q_hasEglExtension(EGLDisplay display, const char *extensionName, const QEglApi &egl)
 {
-    QList<QByteArray> extensions =
-        QByteArray(reinterpret_cast<const char *>
-            (eglQueryString(display, EGL_EXTENSIONS))).split(' ');
-    return extensions.contains(extensionName);
+    const QByteArray extensions(egl.eglQueryString(display, EGL_EXTENSIONS));
+    return extensions.split(' ').contains(extensionName);
 }
 
 struct AttrInfo { EGLint attr; const char *name; };
@@ -421,12 +425,12 @@ static struct AttrInfo attrs[] = {
     {EGL_MAX_SWAP_INTERVAL, "EGL_MAX_SWAP_INTERVAL"},
     {-1, nullptr}};
 
-void q_printEglConfig(EGLDisplay display, EGLConfig config)
+void q_printEglConfig(EGLDisplay display, EGLConfig config, const QEglApi &egl)
 {
     EGLint index;
     for (index = 0; attrs[index].attr != -1; ++index) {
         EGLint value;
-        if (eglGetConfigAttrib(display, config, attrs[index].attr, &value)) {
+        if (egl.eglGetConfigAttrib(display, config, attrs[index].attr, &value)) {
             qDebug("\t%s: %d", attrs[index].name, (int)value);
         }
     }

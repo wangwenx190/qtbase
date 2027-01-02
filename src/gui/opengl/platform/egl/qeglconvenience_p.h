@@ -19,7 +19,7 @@
 #include <QtCore/qlist.h>
 #include <QtCore/qsize.h>
 
-#include <QtGui/private/qt_egl_p.h>
+#include <QtGui/private/qeglapi_p.h>
 
 
 QT_BEGIN_NAMESPACE
@@ -31,14 +31,18 @@ Q_GUI_EXPORT bool q_reduceConfigAttributes(QList<EGLint> *configAttributes);
 Q_GUI_EXPORT EGLConfig q_configFromGLFormat(EGLDisplay display,
                                                const QSurfaceFormat &format,
                                                bool highestPixelFormat = false,
-                                               int surfaceType = EGL_WINDOW_BIT);
+                                               int surfaceType = EGL_WINDOW_BIT,
+                                               const QEglApi &egl = QEglApi::system());
 
 Q_GUI_EXPORT QSurfaceFormat q_glFormatFromConfig(EGLDisplay display, const EGLConfig config,
-                                                    const QSurfaceFormat &referenceFormat = {});
+                                                    const QSurfaceFormat &referenceFormat = {},
+                                                    const QEglApi &egl = QEglApi::system());
 
-Q_GUI_EXPORT bool q_hasEglExtension(EGLDisplay display,const char* extensionName);
+Q_GUI_EXPORT bool q_hasEglExtension(EGLDisplay display, const char *extensionName,
+                                   const QEglApi &egl = QEglApi::system());
 
-Q_GUI_EXPORT void q_printEglConfig(EGLDisplay display, EGLConfig config);
+Q_GUI_EXPORT void q_printEglConfig(EGLDisplay display, EGLConfig config,
+                                  const QEglApi &egl = QEglApi::system());
 
 #ifdef Q_OS_UNIX
 Q_GUI_EXPORT QSizeF q_physicalScreenSizeFromFb(int framebufferDevice,
@@ -55,7 +59,7 @@ Q_GUI_EXPORT  qreal q_refreshRateFromFb(int framebufferDevice);
 class Q_GUI_EXPORT QEglConfigChooser
 {
 public:
-    QEglConfigChooser(EGLDisplay display);
+    QEglConfigChooser(EGLDisplay display, const QEglApi &egl = QEglApi::system());
     virtual ~QEglConfigChooser();
 
     EGLDisplay display() const { return m_display; }
@@ -78,6 +82,7 @@ protected:
     EGLDisplay m_display;
     EGLint m_surfaceType;
     bool m_ignore;
+    const QEglApi &m_egl;
 
     int m_confAttrRed;
     int m_confAttrGreen;

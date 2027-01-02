@@ -24,7 +24,7 @@ class Q_GUI_EXPORT QEGLPbuffer : public QPlatformOffscreenSurface
 {
 public:
     QEGLPbuffer(EGLDisplay display, const QSurfaceFormat &format, QOffscreenSurface *offscreenSurface,
-                QEGLPlatformContext::Flags flags = { });
+                QEGLPlatformContext::Flags flags = { }, const QEglApi &egl = QEglApi::system());
     ~QEGLPbuffer();
 
     QSurfaceFormat format() const override { return m_format; }
@@ -37,6 +37,7 @@ private:
     EGLDisplay m_display;
     EGLSurface m_pbuffer;
     bool m_hasSurfaceless;
+    const QEglApi &m_egl;
 };
 
 QT_END_NAMESPACE

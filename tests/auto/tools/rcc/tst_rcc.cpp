@@ -8,14 +8,18 @@
 #include <QtCore/QString>
 #include <QtCore/QCoreApplication>
 #include <QtCore/QByteArray>
+#include <QtCore/QBuffer>
 #include <QtCore/QDir>
+#include <QtCore/QtEndian>
 #include <QtCore/QFile>
 #include <QtCore/QProcess>
 #include <QtCore/QDirIterator>
 #include <QtCore/QMap>
 #include <QtCore/QList>
 #include <QtCore/QResource>
+#include <QtCore/QScopeGuard>
 #include <QtCore/QLocale>
+#include <QtCore/QTemporaryDir>
 #include <QtCore/QtGlobal>
 
 #include <algorithm>
@@ -62,6 +66,12 @@ private slots:
 
     void binary_data();
     void binary();
+
+    void streamingBinary_data();
+    void streamingBinary();
+    void indexedDirectory();
+    void embeddedLzma_data();
+    void embeddedLzma();
 
     void readback_data();
     void readback();
@@ -367,6 +377,286 @@ void tst_rcc::binary()
     }
 
     }
+}
+
+void tst_rcc::streamingBinary_data()
+{
+    QTest::addColumn<QString>("version");
+    QTest::addColumn<QStringList>("options");
+    QTest::addColumn<int>("compression");
+    QTest::newRow("v4-uncompressed") << QString("4") << QStringList{"--no-compress"}
+                                    << int(QResource::NoCompression);
+#ifndef QT_NO_COMPRESS
+    for (const char *version : {"1", "2", "3", "4"}) {
+        QTest::addRow("v%s-default", version) << QString::fromLatin1(version) << QStringList{}
+                                             << int(QResource::ZstdCompression);
+        QTest::addRow("v%s-lzma", version) << QString::fromLatin1(version)
+                << QStringList{"--compress-algo", "lzma", "--compress", "0"}
+                << int(QResource::LzmaCompression);
+    }
+    for (const char *version : {"3", "4"}) {
+        QTest::addRow("v%s-lzma2", version) << QString::fromLatin1(version)
+                << QStringList{"--compress-algo", "lzma2", "--compress", "0"}
+                << int(QResource::Lzma2Compression);
+    }
+    QTest::newRow("v4-threshold") << QString("4") << QStringList{"--threshold", "100"}
+                                 << int(QResource::NoCompression);
+#endif
+}
+
+void tst_rcc::indexedDirectory()
+{
+#if !QT_CONFIG(temporaryfile) || !(defined(Q_OS_WIN) || (defined(Q_OS_UNIX) && !defined(Q_OS_INTEGRITY)))
+    QSKIP("Requires temporary files and memory mapping");
+#else
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    auto write = [&](const QString &name, const QByteArray &data) {
+        QFile file(dir.filePath(name));
+        return file.open(QIODevice::WriteOnly) && file.write(data) == data.size();
+    };
+    QVERIFY(write("a", "alpha"));
+    QVERIFY(write("b", "beta"));
+    QByteArray xml = "<RCC><qresource prefix=\"/indexed/sub\">";
+    for (int i = 0; i < 512; ++i)
+        xml += "<file alias=\"item" + QByteArray::number(i) + "\">a</file>";
+    // Aa and BQ share the RCC hash. Also keep all locales of one name.
+    xml += "<file alias=\"Aa\">a</file><file alias=\"BQ\">b</file></qresource>"
+           "<qresource prefix=\"/indexed/sub\" lang=\"de\"><file alias=\"Aa\">b</file>"
+           "</qresource></RCC>";
+    QVERIFY(write("test.qrc", xml));
+    const QString bundle = dir.filePath("test.rcc");
+    QProcess rcc;
+    rcc.start(m_rcc, { "--binary", "--format-version", "4", "--no-compress",
+                       "-o", bundle, dir.filePath("test.qrc") });
+    QVERIFY(rcc.waitForFinished());
+    QCOMPARE(rcc.exitCode(), 0);
+    QVERIFY(QResource::registerResource(bundle));
+    const auto cleanup = qScopeGuard([&] { QResource::unregisterResource(bundle); });
+    const QString base = ":/indexed/sub/";
+    for (int i = 0; i < 512; ++i)
+        QCOMPARE(QResource(base + "item" + QString::number(i)).uncompressedData(), "alpha");
+    QCOMPARE(QResource(base + "Aa", QLocale::c()).uncompressedData(), "alpha");
+    QCOMPARE(QResource(base + "Aa", QLocale(QLocale::German)).uncompressedData(), "beta");
+    QCOMPARE(QResource(base + "BQ").uncompressedData(), "beta");
+    QVERIFY(!QResource(base + "absent").isValid());
+    for (int pass = 0; pass < 2; ++pass)
+        QCOMPARE(QDir(base).entryList(QDir::Files).size(), 514);
+#endif
+}
+
+void tst_rcc::streamingBinary()
+{
+#if !QT_CONFIG(temporaryfile) || !(defined(Q_OS_WIN) || (defined(Q_OS_UNIX) && !defined(Q_OS_INTEGRITY)))
+    QSKIP("RCC v4 round trips require temporary files and memory mapping");
+#else
+    QFETCH(QString, version);
+    QFETCH(QStringList, options);
+    QFETCH(int, compression);
+
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QByteArray contents = QByteArray("streaming resource\n").repeated(50000);
+    const QString qrc = directory.filePath("assets.qrc");
+    const QString bundle = directory.filePath("assets.rcc");
+    const QString extracted = directory.filePath("extracted");
+
+    auto writeFile = [](const QString &path, const QByteArray &data) {
+        QFile file(path);
+        return file.open(QIODevice::WriteOnly) && file.write(data) == data.size() && file.flush();
+    };
+    QVERIFY(writeFile(directory.filePath("payload"), contents));
+    QVERIFY(writeFile(directory.filePath("other"), "other"));
+    QVERIFY(writeFile(qrc,
+                      "<RCC><qresource prefix=\"/assets\">"
+                      "<file alias=\"nested/payload\">payload</file>"
+                      "<file alias=\"empty\" empty=\"true\">other</file>"
+                      "<file>other</file></qresource>"
+                      "<qresource prefix=\"/assets\" lang=\"de\">"
+                      "<file alias=\"nested/payload\">other</file></qresource></RCC>"));
+    QProcess rcc;
+    auto run = [&](const QStringList &arguments) {
+        rcc.start(m_rcc, arguments);
+        return rcc.waitForFinished() && rcc.exitStatus() == QProcess::NormalExit;
+    };
+    QVERIFY(run(QStringList{"--binary", "--format-version", version, "-o", bundle, qrc} + options));
+    QVERIFY2(rcc.exitCode() == 0, msgProcessFailed(rcc).constData());
+    const QString mount = "/streaming";
+    QVERIFY(QResource::registerResource(bundle, mount));
+    auto unregister = qScopeGuard([&] { QResource::unregisterResource(bundle, mount); });
+    {
+        QResource resource(":/streaming/assets/nested/payload", QLocale::c());
+        QVERIFY(resource.isValid());
+        if (version == "4")
+            QVERIFY(!QResource(":/assets/nested/payload", QLocale::c()).isValid());
+        QCOMPARE(resource.compressionAlgorithm(), QResource::Compression(compression));
+        QCOMPARE(resource.uncompressedSize(), contents.size());
+        QCOMPARE(resource.uncompressedData(), contents);
+        if (version != "1")
+            QCOMPARE(resource.lastModified().toMSecsSinceEpoch(),
+                     QFileInfo(directory.filePath("payload")).lastModified().toMSecsSinceEpoch());
+        if (compression == QResource::Lzma2Compression) {
+            const auto payload = QByteArrayView(reinterpret_cast<const char *>(resource.data()),
+                                                resource.size());
+            QVERIFY(payload.startsWith(QByteArrayView("\xfd" "7zXZ\0", 6)));
+        }
+#ifndef QT_NO_COMPRESS
+        if (compression == QResource::LzmaCompression) {
+            const uchar *payload = resource.data();
+            if (version == "1" || version == "2") {
+                QVERIFY(resource.size() >= 13);
+                QCOMPARE(qFromLittleEndian<quint64>(payload + 5), quint64(contents.size()));
+            } else {
+                // Reframe the raw LZMA1 payload as a standalone .lzma stream.
+                // This checks the byte order and that RCC did not store an XZ
+                // stream or another copy of the decoded size in the payload.
+                QVERIFY(resource.size() >= 7);
+                QVERIFY(payload[0] <= 32);
+                QCOMPARE(payload[1], 0x5d); // lc=3, lp=0, pb=2
+                const quint32 dictionary = (2u | (payload[0] & 1u)) << (payload[0] / 2 + 11);
+                QByteArray standalone(13, Qt::Uninitialized);
+                standalone[0] = char(payload[1]);
+                qToLittleEndian(dictionary, standalone.data() + 1);
+                qToLittleEndian(quint64(contents.size()), standalone.data() + 5);
+                standalone.append(reinterpret_cast<const char *>(payload + 2), resource.size() - 2);
+                QBuffer input(&standalone);
+                QBuffer output;
+                QVERIFY(input.open(QIODevice::ReadOnly));
+                QVERIFY(output.open(QIODevice::WriteOnly));
+                QVERIFY(qUncompressStream(input, output, QCompressionAlgorithm::Lzma));
+                QCOMPARE(output.data(), contents);
+            }
+        }
+#endif
+        QFile viaFile(resource.absoluteFilePath());
+        QVERIFY(viaFile.open(QIODevice::ReadOnly));
+        QCOMPARE(viaFile.readAll(), contents);
+        QBuffer output;
+        QVERIFY(output.open(QIODevice::WriteOnly));
+        QVERIFY(resource.writeUncompressed(output));
+        QCOMPARE(output.data(), contents);
+    }
+    QVERIFY(QResource::unregisterResource(bundle, mount));
+    unregister.dismiss();
+
+    if (version != "4") {
+#ifndef QT_NO_COMPRESS
+        if (version != "3") {
+            QVERIFY(run({"--binary", "--format-version", version, "--compress-algo", "lzma2",
+                         "-o", bundle, qrc}));
+            QVERIFY(rcc.exitCode() != 0);
+            QVERIFY(rcc.readAllStandardError().contains("LZMA2 requires RCC format version 3"));
+        }
+#endif
+        return;
+    }
+
+    QVERIFY(run({"--extract", ":/assets/nested/payload", "--locale", "C", "-o", extracted, bundle}));
+    QVERIFY2(rcc.exitCode() == 0, msgProcessFailed(rcc).constData());
+    QFile file(extracted);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(file.readAll(), contents);
+    file.close();
+
+    QVERIFY(run({"--extract", ":/assets/nested/payload", "--locale", "de", bundle}));
+    QVERIFY2(rcc.exitCode() == 0, msgProcessFailed(rcc).constData());
+    QCOMPARE(rcc.readAllStandardOutput(), "other");
+
+    QVERIFY(run({"--extract", ":/assets/empty", bundle}));
+    QVERIFY2(rcc.exitCode() == 0, msgProcessFailed(rcc).constData());
+    QVERIFY(rcc.readAllStandardOutput().isEmpty());
+
+    QVERIFY(run({"--extract", ":/assets/missing", "-o", extracted, bundle}));
+    QVERIFY(rcc.exitCode() != 0);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(file.readAll(), contents);
+    file.close();
+
+    QFile rccFile(bundle);
+    QVERIFY(rccFile.open(QIODevice::ReadOnly));
+    const QByteArray packed = rccFile.readAll();
+    rccFile.close();
+    QVERIFY(packed.size() >= 36);
+    QVERIFY(!QResource::registerResource(reinterpret_cast<const uchar *>(packed.constData()), mount));
+    const QString invalid = directory.filePath("invalid.rcc");
+    QVERIFY(writeFile(invalid, packed.chopped(1)));
+    QVERIFY(!QResource::registerResource(invalid, mount));
+
+    if (compression != QResource::NoCompression) {
+        // Change just the declared decoded length of compressed entries.
+        // The metadata is still structurally valid but extraction must fail.
+        QByteArray mismatch = packed;
+        const quint64 tree = qFromBigEndian<quint64>(mismatch.constData() + 8);
+        const quint64 data = qFromBigEndian<quint64>(mismatch.constData() + 16);
+        for (quint64 node = tree; node < quint64(mismatch.size()); node += 26) {
+            const quint16 flags = qFromBigEndian<quint16>(mismatch.constData() + node + 4);
+            if (flags != 4 && flags != 16 && flags != 32)
+                continue;
+            const quint64 offset = qFromBigEndian<quint64>(mismatch.constData() + node + 10);
+            qToBigEndian<quint64>(contents.size() - 1, mismatch.data() + data + offset + 8);
+        }
+        QVERIFY(writeFile(invalid, mismatch));
+        QVERIFY(QResource::registerResource(invalid, mount));
+        QVERIFY(QResource::unregisterResource(invalid, mount));
+        QVERIFY(run({"--extract", ":/assets/nested/payload", "--locale", "C", "-o",
+                     extracted, invalid}));
+        QVERIFY(rcc.exitCode() != 0);
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QCOMPARE(file.readAll(), contents);
+        file.close();
+
+        if (compression == QResource::LzmaCompression) {
+            auto checkProperties = [&](int property, char invalidValue) {
+                QByteArray damaged = packed;
+                for (quint64 node = tree; node < quint64(damaged.size()); node += 26) {
+                    if (qFromBigEndian<quint16>(damaged.constData() + node + 4) != 32)
+                        continue;
+                    const quint64 offset = qFromBigEndian<quint64>(damaged.constData() + node + 10);
+                    damaged[data + offset + 16 + property] = invalidValue;
+                }
+                QVERIFY(writeFile(invalid, damaged));
+                QVERIFY(QResource::registerResource(invalid, mount));
+                const auto unmount = qScopeGuard([&] { QResource::unregisterResource(invalid, mount); });
+                const QResource resource(":/streaming/assets/nested/payload", QLocale::c());
+                QBuffer output;
+                QVERIFY(output.open(QIODevice::WriteOnly));
+                QVERIFY(!resource.writeUncompressed(output));
+                QVERIFY(output.data().isEmpty());
+            };
+            checkProperties(0, 41); // Unknown dictionary code
+            checkProperties(1, 0x5f); // lc=5, lp=0, pb=2 (lc + lp > 4)
+        }
+    }
+
+    QVERIFY(run({"--binary", "--format-version", "4", "--compress-algo", "zlib", "-o", bundle, qrc}));
+    QVERIFY(rcc.exitCode() != 0);
+    QVERIFY(rccFile.open(QIODevice::ReadOnly));
+    QCOMPARE(rccFile.readAll(), packed);
+#endif
+}
+
+void tst_rcc::embeddedLzma_data()
+{
+    QTest::addColumn<QString>("path");
+    QTest::addColumn<QResource::Compression>("algorithm");
+    QTest::newRow("compact-lzma") << QString(":/embedded-lzma/compressme.txt")
+                                << QResource::LzmaCompression;
+    QTest::newRow("lzma2") << QString(":/embedded-lzma2/compressme.txt")
+                         << QResource::Lzma2Compression;
+}
+
+void tst_rcc::embeddedLzma()
+{
+    QFETCH(QString, path);
+    QFETCH(QResource::Compression, algorithm);
+    const QResource resource(path);
+    QVERIFY(resource.isValid());
+    QCOMPARE(resource.compressionAlgorithm(), algorithm);
+
+    QFile source(m_dataPath + QStringLiteral("/binary/aliasdir/compressme.txt"));
+    QVERIFY(source.open(QIODevice::ReadOnly));
+    QCOMPARE(resource.uncompressedSize(), source.size());
+    QCOMPARE(resource.uncompressedData(), source.readAll());
 }
 
 void tst_rcc::readback_data()

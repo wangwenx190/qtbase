@@ -169,10 +169,7 @@ int QWindowsFontEngine::getGlyphIndexes(const QChar *str, int numChars, QGlyphLa
             QStringIterator it(str, str + numChars);
             while (it.hasNext()) {
                 const uint uc = it.next();
-                if (uc >= tm.tmFirstChar && uc <= tm.tmLastChar)
-                    glyphs->glyphs[glyph_pos] = uc;
-                else
-                    glyphs->glyphs[glyph_pos] = 0;
+                glyphs->glyphs[glyph_pos] = glyphIndex(uc);
                 if (glyphs->glyphs[glyph_pos] || isIgnorableChar(uc))
                     (*mappedGlyphs)++;
                 ++glyph_pos;
@@ -260,7 +257,19 @@ glyph_t QWindowsFontEngine::glyphIndex(uint ucs4) const
     } else if (ttf) {
         glyph = getTrueTypeGlyphIndex(cmap, cmapSize, ucs4);
     } else if (ucs4 >= tm.tmFirstChar && ucs4 <= tm.tmLastChar) {
-        glyph = ucs4;
+        // Bitmap fonts can report the entire BMP in TEXTMETRIC, including
+        // holes. Check coverage, but keep the character code for ExtTextOutW.
+        const HDC hdc = m_fontEngineData->hdc;
+        const HGDIOBJ previous = SelectObject(hdc, hfont);
+        if (previous) {
+            const WCHAR ch = WCHAR(ucs4);
+            WORD index = 0;
+            if (GetGlyphIndicesW(hdc, &ch, 1, &index, GGI_MARK_NONEXISTING_GLYPHS) == 1
+                    && index != 0xffff) {
+                glyph = ucs4;
+            }
+            SelectObject(hdc, previous);
+        }
     }
 
     return glyph;

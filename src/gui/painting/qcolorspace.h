@@ -65,6 +65,13 @@ public:
         Cmyk = 3,
     };
     Q_ENUM(ColorModel)
+    enum class RenderingIntent : uint8_t {
+        Perceptual,
+        RelativeColorimetric,
+        Saturation,
+        AbsoluteColorimetric
+    };
+    Q_ENUM(RenderingIntent)
 
     struct PrimaryPoints
     {
@@ -153,6 +160,9 @@ public:
     QByteArray iccProfile() const;
 
     QColorTransform transformationToColorSpace(const QColorSpace &colorspace) const;
+    QColorTransform transformationToColorSpace(const QColorSpace &colorspace,
+                                               RenderingIntent intent,
+                                               bool blackPointCompensation = false) const;
 
     operator QVariant() const;
 

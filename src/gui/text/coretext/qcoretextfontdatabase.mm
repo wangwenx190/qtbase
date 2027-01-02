@@ -109,6 +109,9 @@ void QCoreTextFontDatabase::populateFontDatabase()
     QCFType<CFArrayRef> familyNames = CTFontManagerCopyAvailableFontFamilyNames();
     for (NSString *familyName in familyNames.as<const NSArray *>())
         QPlatformFontDatabase::registerFontFamily(QString::fromNSString(familyName));
+#if defined(Q_OS_MACOS)
+    m_availableFamilyNames = std::move(familyNames);
+#endif
 
     // Some fonts has special handling since macOS Catalina: It is available
     // on the platform, so that it may be used by applications directly, but does not
@@ -234,27 +237,26 @@ void QCoreTextFontDatabase::populateFontDatabase()
 bool QCoreTextFontDatabase::populateFamilyAliases(const QString &missingFamily)
 {
 #if defined(Q_OS_MACOS)
+    if (missingFamily.isEmpty() || m_hasPopulatedAliases)
+        return false;
+
     if (isFamilyPopulated(missingFamily)) {
         // We got here because one of the other properties of the font mismatched,
         // for example the style, so there's no point in populating font aliases.
         return false;
     }
 
-    if (m_hasPopulatedAliases)
-        return false;
-
     // There's no API to go from a localized family name to its non-localized
-    // name, so we have to resort to enumerating all the available fonts and
-    // doing a reverse lookup.
+    // name. Reverse-map the initial family list without asking Core Text to
+    // enumerate it again.
 
     qCDebug(lcQpaFonts) << "Populating family aliases...";
     QElapsedTimer elapsed;
     elapsed.start();
 
     QString nonLocalizedMatch;
-    QCFType<CFArrayRef> familyNames = CTFontManagerCopyAvailableFontFamilyNames();
     NSFontManager *fontManager = NSFontManager.sharedFontManager;
-    for (NSString *familyName in familyNames.as<const NSArray *>()) {
+    for (NSString *familyName in m_availableFamilyNames.as<const NSArray *>()) {
         NSString *localizedFamilyName = [fontManager localizedNameForFamily:familyName face:nil];
         if (![localizedFamilyName isEqual:familyName]) {
             QString nonLocalizedFamily = QString::fromNSString(familyName);
@@ -265,6 +267,7 @@ bool QCoreTextFontDatabase::populateFamilyAliases(const QString &missingFamily)
         }
     }
     m_hasPopulatedAliases = true;
+    m_availableFamilyNames = {};
 
     if (lcQpaFonts().isWarningEnabled()) {
         QString warningMessage;
@@ -315,6 +318,9 @@ void QCoreTextFontDatabase::invalidate()
 {
     qCDebug(lcQpaFonts) << "Invalidating font database";
     m_hasPopulatedAliases = false;
+#if defined(Q_OS_MACOS)
+    m_availableFamilyNames = {};
+#endif
 
     qDeleteAll(m_themeFonts);
     m_themeFonts.clear();
@@ -739,7 +745,9 @@ QStringList QCoreTextFontDatabase::fallbacksForFamily(const QString &family,
             CFMutableArrayRef tmp = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
             CFArrayAppendValue(tmp, styleDescriptor);
             QCFType<CFArrayRef> styleFallbacks = fallbacksForDescriptor(styleDescriptor);
-            CFArrayAppendArray(tmp, styleFallbacks, CFRangeMake(0, CFArrayGetCount(styleFallbacks)));
+            if (styleFallbacks)
+                CFArrayAppendArray(tmp, styleFallbacks,
+                                   CFRangeMake(0, CFArrayGetCount(styleFallbacks)));
             fallbackFonts = tmp;
         }
     }

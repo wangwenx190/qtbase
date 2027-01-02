@@ -26,6 +26,7 @@ class Q_GUI_EXPORT QWindowsFontDatabaseFT : public QFreeTypeFontDatabase
 public:
     void populateFontDatabase() override;
     bool populateFamilyAliases(const QString &familyName) override;
+    bool hasDeferredFontFallbacks() const override { return true; }
     void populateFamily(const QString &familyName) override;
     QFontEngine *fontEngine(const QFontDef &fontDef, void *handle) override;
     QFontEngine *fontEngine(const QByteArray &fontData, qreal pixelSize,

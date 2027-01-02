@@ -32,6 +32,7 @@
 #  define adler32               z_adler32
 #  define adler32_combine       z_adler32_combine
 #  define adler32_combine64     z_adler32_combine64
+#  define adler32_simd_built    z_adler32_simd_built
 #  define adler32_z             z_adler32_z
 #  ifndef Z_SOLO
 #    define compress              z_compress
@@ -47,6 +48,7 @@
 #  define crc32_combine_gen     z_crc32_combine_gen
 #  define crc32_combine_gen64   z_crc32_combine_gen64
 #  define crc32_combine_op      z_crc32_combine_op
+#  define crc32_hw_built        z_crc32_hw_built
 #  define crc32_z               z_crc32_z
 #  define deflate               z_deflate
 #  define deflateBound          z_deflateBound
@@ -264,16 +266,12 @@
      typedef unsigned long z_size_t;
 #  endif
 #else
-#  define z_longlong long long
-#  if defined(NO_SIZE_T)
-     typedef unsigned NO_SIZE_T z_size_t;
-#  elif defined(STDC)
+#  ifdef STDC
 #    include <stddef.h>
      typedef size_t z_size_t;
 #  else
      typedef unsigned long z_size_t;
 #  endif
-#  undef z_longlong
 #endif
 
 /* Maximum value for memLevel in deflateInit2 */
@@ -433,6 +431,26 @@ typedef uLong FAR uLongf;
    typedef Byte       *voidp;
 #endif
 
+/* Find a four-byte unsigned integer type, Z_U4, for z_crc_t. Start with the
+   sizes that gcc, clang, and compatible compilers predefine. Then try MSVC's
+   fixed sizes. Lastly, use limits.h. The first two need no header, so they
+   work with Z_SOLO. */
+#if !defined(Z_U4) && defined(__CHAR_BIT__) && defined(__SIZEOF_SHORT__) && \
+    defined(__SIZEOF_INT__) && defined(__SIZEOF_LONG__)
+#  if __CHAR_BIT__ != 8
+#  elif __SIZEOF_INT__ == 4
+#    define Z_U4 unsigned
+#  elif __SIZEOF_LONG__ == 4
+#    define Z_U4 unsigned long
+#  elif __SIZEOF_SHORT__ == 4
+#    define Z_U4 unsigned short
+#  endif
+#endif
+#if !defined(Z_U4) && defined(_MSC_VER)
+#  if _MSC_VER >= 1400
+#    define Z_U4 unsigned
+#  endif
+#endif
 #if !defined(Z_U4) && !defined(Z_SOLO) && defined(STDC)
 #  include <limits.h>
 #  if (UINT_MAX == 0xffffffffUL)

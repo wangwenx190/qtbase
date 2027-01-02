@@ -1763,25 +1763,22 @@ void tst_QOpenGL::clipRect()
 #if QT_CONFIG(egl)
 void tst_QOpenGL::dontCrashOnInvalidContextThreadTeardown()
 {
-    class Thread : public QThread
-    {
-        void run() override
-        {
-            auto context = std::make_unique<QOpenGLContext>();
-            QVERIFY(context->create());
-            QScopedPointer<QSurface> surface(createSurface(int(QSurface::Window)));
-            QVERIFY(context->makeCurrent(surface.data()));
-            auto eglContext = context->nativeInterface<QNativeInterface::QEGLContext>();
-            if (!eglContext) {
-                QSKIP("Need an egl context for this test");
-            }
-            eglContext->invalidateContext();
-            context->doneCurrent();
+    // The test only needs a current context. Create the surface on the GUI
+    // thread because some platforms use a native window even for offscreen GL.
+    QScopedPointer<QSurface> surface(createSurface(int(QSurface::Offscreen)));
+    QScopedPointer<QThread> thread(QThread::create([&] {
+        auto context = std::make_unique<QOpenGLContext>();
+        QVERIFY(context->create());
+        auto eglContext = context->nativeInterface<QNativeInterface::QEGLContext>();
+        if (!eglContext) {
+            QSKIP("Need an EGL context for this test");
         }
-    };
-    Thread thread;
-    thread.start();
-    thread.wait();
+        QVERIFY(context->makeCurrent(surface.data()));
+        eglContext->invalidateContext();
+        context->doneCurrent();
+    }));
+    thread->start();
+    thread->wait();
 }
 #endif
 

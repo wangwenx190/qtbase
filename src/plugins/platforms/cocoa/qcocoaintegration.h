@@ -30,6 +30,8 @@ Q_FORWARD_DECLARE_OBJC_CLASS(NSToolbar);
 
 QT_BEGIN_NAMESPACE
 
+class QCocoaEGLIntegration;
+
 class QCocoaIntegration : public QObject, public QPlatformIntegration
 #ifndef QT_NO_OPENGL
     , public QNativeInterface::Private::QCocoaGLIntegration
@@ -55,6 +57,9 @@ public:
 #ifndef QT_NO_OPENGL
     QPlatformOpenGLContext *createPlatformOpenGLContext(QOpenGLContext *context) const override;
     QOpenGLContext *createOpenGLContext(NSOpenGLContext *, QOpenGLContext *shareContext) const override;
+#if QT_CONFIG(egl)
+    bool usesAngle() const;
+#endif
 #endif
     QPlatformBackingStore *createPlatformBackingStore(QWindow *widget) const override;
 
@@ -114,6 +119,13 @@ private:
     QScopedPointer<QCocoaNativeInterface> mNativeInterface;
     mutable QScopedPointer<QCocoaServices> mServices;
     QScopedPointer<QAppleKeyMapper> mKeyboardMapper;
+
+#ifndef QT_NO_OPENGL
+    bool m_conflictingOpenGLAttributes = false;
+#endif
+#if QT_CONFIG(opengl) && QT_CONFIG(egl)
+    QScopedPointer<QCocoaEGLIntegration> m_eglIntegration;
+#endif
 
 #if QT_CONFIG(vulkan)
     mutable QCocoaVulkanInstance *mCocoaVulkanInstance = nullptr;

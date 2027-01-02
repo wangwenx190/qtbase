@@ -271,7 +271,10 @@ static void formatStringSequence(QTextStream &str, Iterator it, Iterator end,
     int length = 0;
     while (it != end) {
         const auto code = characterCode(*it);
-        if (code >= 0x80) {
+        if (code >= 0x80 && code < 0xa0 && escapePrefix && _language == Language::Cpp) {
+            // C++17 disallows universal character names for C1 controls.
+            length += formatEscapedNumber(str, code, 8, 3);
+        } else if (code >= 0x80) {
             length += formatEscapedNumber(str, code, escapeIntegerBase, escapeWidth, escapePrefix);
         } else if (const int l = formatSpecialCharacter(str, code)) {
             length += l;
@@ -299,7 +302,21 @@ void _formatString(QTextStream &str, const QString &value, const QString &indent
     switch (encoding) {
     // Special characters as 3 digit octal escapes (u8"\303\234mlaut")
     case Encoding::Utf8: {
-        if (qString && _language == Language::Cpp)
+        // QStringLiteral stores UTF-16 directly. Keep narrow strings for
+        // translation keys, and preserve fromUtf8's leading BOM handling.
+        const bool cppString = qString && _language == Language::Cpp;
+        if (cppString && !value.startsWith(QChar::ByteOrderMark)) {
+            str << "QStringLiteral(";
+            if (std::any_of(value.cbegin(), value.cend(), isSurrogate)) {
+                const auto ucs4 = value.toUcs4();
+                formatStringSequence(str, ucs4.cbegin(), ucs4.cend(), indent, 16, 8, 'U');
+            } else {
+                formatStringSequence(str, value.cbegin(), value.cend(), indent, 16, 4, 'u');
+            }
+            str << ')';
+            break;
+        }
+        if (cppString)
             str << "QString::fromUtf8(";
         const QByteArray utf8 = value.toUtf8();
         formatStringSequence(str, utf8.cbegin(), utf8.cend(), indent, 8, 3);

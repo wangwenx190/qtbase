@@ -188,7 +188,7 @@ public:
         sizePolicy1.setVerticalStretch(0);
         sizePolicy1.setHeightForWidth(ledWidget->sizePolicy().hasHeightForWidth());
         ledWidget->setSizePolicy(sizePolicy1);
-        ledWidget->setPixmap(QPixmap(QString::fromUtf8(":/ledoff.png")));
+        ledWidget->setPixmap(QPixmap(QStringLiteral(":/ledoff.png")));
         ledWidget->setAlignment(Qt::AlignmentFlag::AlignCenter);
 
         vboxLayout2->addWidget(ledWidget);
@@ -316,7 +316,7 @@ public:
         vboxLayout4->setObjectName("vboxLayout4");
         doubleLedWidget = new LEDWidget(frame_2);
         doubleLedWidget->setObjectName("doubleLedWidget");
-        doubleLedWidget->setPixmap(QPixmap(QString::fromUtf8(":/ledoff.png")));
+        doubleLedWidget->setPixmap(QPixmap(QStringLiteral(":/ledoff.png")));
         doubleLedWidget->setAlignment(Qt::AlignmentFlag::AlignCenter);
 
         vboxLayout4->addWidget(doubleLedWidget);

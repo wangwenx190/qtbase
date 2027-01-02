@@ -3097,8 +3097,8 @@ void tst_QWidget::activation()
     widget1.setWindowTitle(widget1.objectName());
 
     QWidget widget2;
-    widget1.setObjectName("activation-Widget2");
-    widget1.setWindowTitle(widget2.objectName());
+    widget2.setObjectName("activation-Widget2");
+    widget2.setWindowTitle(widget2.objectName());
 
     widget1.show();
     widget2.show();
@@ -6508,10 +6508,12 @@ void tst_QWidget::setGeometry_win()
     widget.show();
     RECT rt;
     ::GetWindowRect(winHandleOf(&widget), &rt);
-    QVERIFY2(rt.left <= m_availableTopLeft.x(),
-             msgComparisonFailed(int(rt.left), "<=", m_availableTopLeft.x()));
-    QVERIFY2(rt.top <= m_availableTopLeft.y(),
-             msgComparisonFailed(int(rt.top), "<=", m_availableTopLeft.y()));
+    // GetWindowRect reports native pixels even on a scaled desktop.
+    const QPoint nativeTopLeft = QHighDpi::toNativePixels(m_availableTopLeft, widget.screen());
+    QVERIFY2(rt.left <= nativeTopLeft.x(),
+             msgComparisonFailed(int(rt.left), "<=", nativeTopLeft.x()));
+    QVERIFY2(rt.top <= nativeTopLeft.y(),
+             msgComparisonFailed(int(rt.top), "<=", nativeTopLeft.y()));
 }
 #endif // defined (Q_OS_WIN)
 
@@ -7578,6 +7580,8 @@ void tst_QWidget::setToolTip()
     widget.setWindowTitle(widget.objectName());
     widget.show();
     QVERIFY(QTest::qWaitForWindowExposed(&widget));
+    // Normal tooltip delivery requires an active window.
+    QVERIFY(QTest::qWaitForWindowActive(&widget));
     EventSpy<QWidget> spy(&widget, QEvent::ToolTipChange);
     QCOMPARE(spy.count(), 0);
 
@@ -12129,6 +12133,12 @@ void tst_QWidget::childAt()
     emptyChild->setAutoFillBackground(true);
     emptyChild->setGeometry(0, 159, 160, 0);
 
+    QWidget singlePixel(&parent);
+    singlePixel.setGeometry(2, 3, 1, 1);
+    QCOMPARE(parent.childAt(2, 3), &singlePixel);
+    QVERIFY(!parent.childAt(QPointF(2.1, 3)));
+    QVERIFY(!parent.childAt(QPointF(2, 2.9)));
+
     QVERIFY(!parent.childAt(19, 19));
     QVERIFY(!parent.childAt(180, 180));
     QCOMPARE(parent.childAt(20, 20), grandChild);
@@ -12242,7 +12252,8 @@ void tst_QWidget::nativeChildFocus()
     p2->setAttribute(Qt::WA_NativeWindow);
     QVERIFY(QTest::qWaitForWindowExposed(&w));
 
-    QCOMPARE(QApplication::activeWindow(), &w);
+    // Exposure may be delivered synchronously before native activation.
+    QTRY_COMPARE(QApplication::activeWindow(), &w);
     QCOMPARE(QApplication::focusWidget(), static_cast<QWidget*>(p1));
 }
 
@@ -12733,7 +12744,8 @@ void tst_QWidget::touchEventsForGesturePendingWidgets()
 
     QWindow* window = parent.windowHandle();
     QVERIFY(QTest::qWaitForWindowExposed(window));
-    QTest::qWait(500); // needed for QApplication::topLevelAt(), which is used by QGestureManager
+    // The gesture manager hit-tests the global position on the desktop.
+    QTRY_COMPARE(QApplication::topLevelAt(parent.mapToGlobal(QPoint(20, 20))), &parent);
     QCOMPARE(child.m_touchEventCount, 0);
     QCOMPARE(child.m_gestureEventCount, 0);
     QCOMPARE(parent.m_touchEventCount, 0);

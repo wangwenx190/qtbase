@@ -1253,6 +1253,11 @@ function(qt_internal_add_test name)
                 qt_path_join(testdata_install_dir ${QT_INSTALL_DIR}
                              "${relative_path_to_test_project}")
 
+                # A standalone test can have both the install prefix and the
+                # relative directory empty for files next to CMakeLists.txt.
+                if("${testdata_install_dir}" STREQUAL "")
+                    set(testdata_install_dir ".")
+                endif()
                 if (IS_DIRECTORY "${testdata}")
                     qt_install(
                         DIRECTORY "${testdata}"

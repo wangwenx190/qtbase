@@ -75,6 +75,7 @@ private:
 
 #if defined(Q_OS_MACOS)
     QMacNotificationObserver m_fontSetObserver;
+    QCFType<CFArrayRef> m_availableFamilyNames;
 #endif
 };
 

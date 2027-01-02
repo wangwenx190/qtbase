@@ -20,6 +20,7 @@
 #include <functional>
 #include <initializer_list>
 #include <map>
+#include <memory>
 #include <algorithm>
 
 QT_BEGIN_NAMESPACE
@@ -132,6 +133,20 @@ public:
             insertionHint = m.emplace_hint(insertionHint, src2It->first, src2It->second);
     }
 
+#ifdef __cpp_lib_node_extract
+    // Both maps are unique. Move only the smaller tree's nodes, replacing
+    // equivalent keys as well as values to retain source precedence.
+    void mergeOverwriting(Map &source)
+    {
+        m.merge(source);
+        while (!source.empty()) {
+            auto node = source.extract(source.begin());
+            auto hint = m.erase(m.find(node.key()));
+            m.insert(hint, std::move(node));
+        }
+    }
+#endif
+
     // Merge source into this one without changing source as std::map::merge would
     void insertMap(const Map &source)
     {
@@ -220,34 +235,20 @@ public:
 
     EraseResult erase(const_iterator first, const_iterator last) const
     {
-        EraseResult result;
-        result.data = new QMapData;
-        result.it = result.data->m.end();
-        const auto newDataEnd = result.it;
+        auto data = std::make_unique<QMapData>();
+        const auto end = data->m.cend();
+        for (auto i = m.cbegin(); i != first; ++i)
+            data->m.insert(end, *i);
 
-        auto i = m.begin();
-        const auto e = m.end();
-
-        // copy over all the elements before first
-        while (i != first) {
-            result.it = result.data->m.insert(newDataEnd, *i);
-            ++i;
+        // Skip the erased range in O(1). Remember the first retained
+        // successor even when the erased range starts at begin().
+        auto successor = data->m.end();
+        if (last != m.cend()) {
+            successor = data->m.insert(end, *last);
+            while (++last != m.cend())
+                data->m.insert(end, *last);
         }
-
-        // skip until last
-        while (i != last)
-            ++i;
-
-        // copy from last to the end
-        while (i != e) {
-            result.data->m.insert(newDataEnd, *i);
-            ++i;
-        }
-
-        if (result.it != newDataEnd)
-            ++result.it;
-
-        return result;
+        return { data.release(), successor };
     }
 };
 
@@ -463,12 +464,14 @@ public:
         if (!d.isShared())
             return size_type(d->m.erase(key));
 
-        QtPrivate::QExplicitlySharedDataPointerV2<MapData> newData(new MapData);
-        size_type result = newData->copyIfNotEquivalentTo(d->m, key).count;
-
-        d.swap(newData);
-
-        return result;
+        // A missing key leaves a shared tree untouched.
+        const auto first = d->m.find(key);
+        if (first == d->m.end())
+            return 0;
+        const auto last = std::next(first);
+        const auto oldSize = size();
+        d.reset(d->erase(first, last).data);
+        return oldSize - size();
     }
 
     template <typename Predicate>
@@ -539,10 +542,7 @@ public:
     T &operator[](const Key &key)
     {
         const auto hold = referenceHoldingDetach();
-        auto i = d->m.find(key);
-        if (i == d->m.end())
-            i = d->m.insert({key, T()}).first;
-        return i->second;
+        return d->m.try_emplace(key).first->second;
     }
 
     // CHANGE: return T, not const T!
@@ -865,10 +865,9 @@ public:
             detach();
             return iterator(d->m.emplace(key, value).first);
         } else if (d.isShared()) {
-            auto posDistance = std::distance(d->m.cbegin(), pos.i);
-            const auto hold = referenceHoldingDetachExcept(key);
-            auto dpos = std::next(d->m.cbegin(), posDistance);
-            return iterator(d->m.insert_or_assign(dpos, key, value));
+            // Detaching omits an equivalent key, so the old hint's rank
+            // may even be past the new end. Avoid two linear walks.
+            return insert(key, value);
         }
         return iterator(d->m.insert_or_assign(pos.i, key, value));
     }
@@ -893,8 +892,12 @@ public:
 #ifdef __cpp_lib_node_extract
         // Since std::map::merge is destructive only use it when not shared
         auto copy = map.d->m;
-        copy.merge(d->m);
-        d->m = std::move(copy);
+        if (copy.size() <= d->m.size() / 4) {
+            d->mergeOverwriting(copy);
+        } else {
+            copy.merge(d->m);
+            d->m = std::move(copy);
+        }
 #else
         QtPrivate::QExplicitlySharedDataPointerV2<MapData> newD(new MapData);
         const auto commit = qScopeGuard([&] { newD.swap(d); });
@@ -911,6 +914,12 @@ public:
             return;
         }
 
+#ifdef __cpp_lib_node_extract
+        if (d && !d.isShared() && map.size() <= size() / 4) {
+            d->mergeOverwriting(map.d->m);
+            return;
+        }
+#endif
         // Otherwise insert into map, and do a swap on return
         const auto commit = qScopeGuard([&] { map.swap(*this); });
         if (isEmpty())
@@ -1214,12 +1223,13 @@ public:
         if (!d.isShared())
             return size_type(d->m.erase(key));
 
-        QtPrivate::QExplicitlySharedDataPointerV2<MapData> newData(new MapData);
-        size_type result = newData->copyIfNotEquivalentTo(d->m, key).count;
-
-        d.swap(newData);
-
-        return result;
+        // A missing key leaves a shared tree untouched.
+        const auto [first, last] = d->m.equal_range(key);
+        if (first == last)
+            return 0;
+        const auto oldSize = size();
+        d.reset(d->erase(first, last).data);
+        return oldSize - size();
     }
 
     size_type remove(const Key &key, const T &value)

@@ -4,9 +4,11 @@
 // Qt-Security score:insignificant reason:build-tool
 
 #include <rcc.h>
+#include "../../corelib/io/qresourceformat_p.h"
 
 #include <qdebug.h>
 #include <qdir.h>
+#include <qendian.h>
 #include <qfile.h>
 #include <qfileinfo.h>
 #include <qhashfunctions.h>
@@ -16,6 +18,8 @@
 #include <qcoreapplication.h>
 #include <qcommandlineoption.h>
 #include <qcommandlineparser.h>
+#include <qresource.h>
+#include <qsavefile.h>
 
 #ifdef Q_OS_WIN
 #  include <fcntl.h>
@@ -26,6 +30,7 @@
 QT_BEGIN_NAMESPACE
 
 using namespace Qt::StringLiterals;
+namespace RccV4 = QtPrivate::RccV4;
 
 void dumpRecursive(const QDir &dir, QTextStream &out)
 {
@@ -35,9 +40,7 @@ void dumpRecursive(const QDir &dir, QTextStream &out)
         if (entry.isDir()) {
             dumpRecursive(entry.filePath(), out);
         } else {
-            out << "<file>"_L1
-                << entry.filePath()
-                << "</file>\n"_L1;
+            out << "    <file>"_L1 << entry.filePath() << "</file>\n"_L1;
         }
     }
 }
@@ -65,7 +68,8 @@ int createProject(const QString &outFileName)
     }
 
     QTextStream out(&file);
-    out << "<!DOCTYPE RCC><RCC version=\"1.0\">\n"
+    out << "<!DOCTYPE RCC>\n"
+           "<RCC version=\"1.0\">\n"
            "<qresource>\n"_L1;
 
     // use "." as dir to get relative file paths
@@ -108,6 +112,62 @@ void writeDepFile(QIODevice &iodev, const QStringList &depsList, const QString &
     out << QChar(u'\n');
 }
 
+static int extractResource(const QString &archive, const QString &resourcePath,
+                           const QString &output, const QLocale &locale)
+{
+    auto fail = [](const QString &message) {
+        fprintf(stderr, "rcc: %s\n", qPrintable(message));
+        return 1;
+    };
+    if (!resourcePath.startsWith(":/"_L1) || resourcePath.size() <= 2
+        || QDir::cleanPath(resourcePath.mid(1)) != resourcePath.mid(1)) {
+        return fail(u"Specify a resource file path such as :/prefix/file"_s);
+    }
+
+    QFile input(archive);
+    if (!input.open(QIODevice::ReadOnly))
+        return fail(u"Unable to open %1: %2"_s.arg(archive, input.errorString()));
+    const QByteArray header = input.peek(8);
+    if (header.size() != 8 || !header.startsWith("qres")
+        || qFromBigEndian<quint32>(header.constData() + 4) != RccV4::Version) {
+        return fail(u"--extract requires a binary RCC v4 bundle"_s);
+    }
+
+    const QString mount = u"/__rcc_extract__"_s;
+    if (!QResource::registerResource(archive, mount))
+        return fail(u"Unable to register RCC v4 bundle %1"_s.arg(archive));
+    // Let the resource release its reference before unregistering the archive.
+    const int result = [&] {
+        QResource resource(u':' + mount + resourcePath.mid(1), locale);
+        QString error;
+        if (output.isEmpty() || output == "-"_L1) {
+#ifdef Q_OS_WIN
+            _setmode(_fileno(stdout), _O_BINARY);
+#endif
+            QFile out;
+            if (!out.open(stdout, QIODevice::WriteOnly))
+                return fail(out.errorString());
+            if (!resource.writeUncompressed(out, &error))
+                return fail(error);
+            return out.flush() ? 0 : fail(out.errorString());
+        }
+        if (QFileInfo(output).canonicalFilePath() == QFileInfo(archive).canonicalFilePath())
+            return fail(u"The extraction output cannot be the input bundle"_s);
+#if QT_CONFIG(temporaryfile)
+        QSaveFile out(output);
+        if (!out.open(QIODevice::WriteOnly))
+            return fail(u"Unable to open %1: %2"_s.arg(output, out.errorString()));
+        if (!resource.writeUncompressed(out, &error))
+            return fail(error);
+        return out.commit() ? 0 : fail(u"Unable to save %1: %2"_s.arg(output, out.errorString()));
+#else
+        return fail(u"Named extraction output requires temporary file support in this build"_s);
+#endif
+    }();
+    QResource::unregisterResource(archive, mount);
+    return result;
+}
+
 int runRcc(int argc, char *argv[])
 {
     QCoreApplication app(argc, argv);
@@ -137,35 +197,31 @@ int runRcc(int argc, char *argv[])
     QCommandLineOption rootOption(QStringLiteral("root"), QStringLiteral("Prefix resource access path with root path."), QStringLiteral("path"));
     parser.addOption(rootOption);
 
-#if QT_CONFIG(zstd) && !defined(QT_NO_COMPRESS)
-#  define ALGOS     "[zstd], zlib, none"
-#elif QT_CONFIG(zstd)
-#  define ALGOS     "[zstd], none"
-#elif !defined(QT_NO_COMPRESS)
-#  define ALGOS     "[zlib], none"
-#else
-#  define ALGOS     "[none]"
-#endif
     const QString &algoDescription =
-            QStringLiteral("Compress input files using algorithm <algo> (" ALGOS ").");
+            QStringLiteral("Compress using <algo> (zstd, lzma, lzma2, zlib, best, none). "
+                           "Default: zstd. LZMA2 requires format v3 or later; zlib is not supported in v4.");
     QCommandLineOption compressionAlgoOption(QStringLiteral("compress-algo"), algoDescription, QStringLiteral("algo"));
     parser.addOption(compressionAlgoOption);
-#undef ALGOS
 
     QCommandLineOption compressOption(QStringLiteral("compress"), QStringLiteral("Compress input files by <level>."), QStringLiteral("level"));
     parser.addOption(compressOption);
 
-    QCommandLineOption nocompressOption(QStringLiteral("no-compress"), QStringLiteral("Disable all compression. Same as --compress-algo=none."));
+    QCommandLineOption nocompressOption(u"no-compress"_s,
+                                        u"Disable all compression, including per-file overrides."_s);
     parser.addOption(nocompressOption);
-
-    QCommandLineOption noZstdOption(QStringLiteral("no-zstd"), QStringLiteral("Disable usage of zstd compression."));
-    parser.addOption(noZstdOption);
 
     QCommandLineOption thresholdOption(QStringLiteral("threshold"), QStringLiteral("Threshold to consider compressing files."), QStringLiteral("level"));
     parser.addOption(thresholdOption);
 
     QCommandLineOption binaryOption(QStringLiteral("binary"), QStringLiteral("Output a binary file for use as a dynamic resource."));
     parser.addOption(binaryOption);
+
+    QCommandLineOption extractOption(u"extract"_s,
+                                     u"Extract one resource from an RCC v4 bundle."_s, u"path"_s);
+    parser.addOption(extractOption);
+    QCommandLineOption localeOption(u"locale"_s, u"Select the locale when extracting a resource."_s,
+                                    u"locale"_s);
+    parser.addOption(localeOption);
 
     QCommandLineOption generatorOption(QStringList{QStringLiteral("g"), QStringLiteral("generator")});
     generatorOption.setDescription(QStringLiteral("Select generator."));
@@ -195,29 +251,52 @@ int runRcc(int argc, char *argv[])
     QCommandLineOption projectOption(QStringLiteral("project"), QStringLiteral("Output a resource file containing all files from the current directory."));
     parser.addOption(projectOption);
 
-    QCommandLineOption formatVersionOption(QStringLiteral("format-version"), QStringLiteral("The RCC format version to write"), QStringLiteral("number"));
+    QCommandLineOption formatVersionOption(u"format-version"_s,
+                                           u"The RCC format version to write (default: 3). "
+                                           "Version 4 requires --binary and a named output file."_s,
+                                           u"number"_s);
     parser.addOption(formatVersionOption);
 
-    parser.addPositionalArgument(QStringLiteral("inputs"), QStringLiteral("Input files (*.qrc)."));
+    parser.addPositionalArgument(u"inputs"_s, u"Input files (*.qrc), or one *.rcc with --extract."_s);
 
 
     //parse options
     parser.process(app);
 
+    const QStringList filenamesIn = parser.positionalArguments();
+    const QString outFilename = parser.value(outputOption);
+    if (parser.isSet(extractOption)) {
+        for (const QString &option : parser.optionNames()) {
+            if (option != "extract"_L1 && option != "locale"_L1
+                && !outputOption.names().contains(option)) {
+                fprintf(stderr, "rcc: --extract cannot be combined with --%s\n", qPrintable(option));
+                return 1;
+            }
+        }
+        if (filenamesIn.size() != 1 || filenamesIn.constFirst() == "-"_L1) {
+            fprintf(stderr, "rcc: --extract requires exactly one input bundle file\n");
+            return 1;
+        }
+        const QLocale locale = parser.isSet(localeOption) ? QLocale(parser.value(localeOption))
+                                                          : QLocale();
+        return extractResource(filenamesIn.constFirst(), parser.value(extractOption),
+                               outFilename, locale);
+    }
+
     QString errorMsg;
 
-    quint8 formatVersion = 3;
+    uint formatVersion = 3;
     if (parser.isSet(formatVersionOption)) {
         bool ok = false;
         formatVersion = parser.value(formatVersionOption).toUInt(&ok);
         if (!ok) {
             errorMsg = "Invalid format version specified"_L1;
-        } else if (formatVersion < 1 || formatVersion > 3) {
+        } else if (formatVersion < 1 || formatVersion > RccV4::Version) {
             errorMsg = "Unsupported format version specified"_L1;
         }
     }
 
-    RCCResourceLibrary library(formatVersion);
+    RCCResourceLibrary library(errorMsg.isEmpty() ? formatVersion : 3);
     if (parser.isSet(nameOption))
         library.setInitName(parser.value(nameOption));
     if (parser.isSet(rootOption)) {
@@ -228,17 +307,10 @@ int runRcc(int argc, char *argv[])
 
     if (parser.isSet(compressionAlgoOption))
         library.setCompressionAlgorithm(RCCResourceLibrary::parseCompressionAlgorithm(parser.value(compressionAlgoOption), &errorMsg));
-    if (parser.isSet(noZstdOption))
-        library.setNoZstd(true);
-    if (library.compressionAlgorithm() == RCCResourceLibrary::CompressionAlgorithm::Zstd) {
-        if (formatVersion < 3)
-            errorMsg = "Zstandard compression requires format version 3 or higher"_L1;
-        if (library.noZstd())
-            errorMsg = "--compression-algo=zstd and --no-zstd both specified."_L1;
-    }
-    if (parser.isSet(nocompressOption))
+    if (parser.isSet(nocompressOption)) {
         library.setCompressionAlgorithm(RCCResourceLibrary::CompressionAlgorithm::None);
-    if (parser.isSet(compressOption) && errorMsg.isEmpty()) {
+        library.setCompressLevel(-2);
+    } else if (parser.isSet(compressOption) && errorMsg.isEmpty()) {
         int level = library.parseCompressionLevel(library.compressionAlgorithm(), parser.value(compressOption), &errorMsg);
         library.setCompressLevel(level);
     }
@@ -276,7 +348,19 @@ int runRcc(int argc, char *argv[])
     const bool list = parser.isSet(listOption);
     const bool map = parser.isSet(mapOption);
     const bool projectRequested = parser.isSet(projectOption);
-    const QStringList filenamesIn = parser.positionalArguments();
+    const bool largeBinary = formatVersion == RccV4::Version && !list && !map && !projectRequested;
+    if (largeBinary && (library.format() != RCCResourceLibrary::Binary
+                        || outFilename.isEmpty() || outFilename == "-"_L1)) {
+        errorMsg = u"RCC v4 requires --binary and a named output file (-o)"_s;
+    }
+    if (largeBinary && parser.isSet(tempOption))
+        errorMsg = u"--temp is not used by RCC v4 (temporary files are managed automatically)"_s;
+#if !QT_CONFIG(temporaryfile)
+    if (largeBinary)
+        errorMsg = u"RCC v4 output requires temporary file support in this build"_s;
+#endif
+    if (parser.isSet(localeOption))
+        errorMsg = u"--locale requires --extract"_s;
 
     for (const QString &file : filenamesIn) {
         if (file == "-"_L1)
@@ -287,7 +371,6 @@ int runRcc(int argc, char *argv[])
         }
     }
 
-    QString outFilename = parser.value(outputOption);
     QString tempFilename = parser.value(tempOption);
     QString depFilename = parser.value(depFileOption);
 
@@ -316,6 +399,9 @@ int runRcc(int argc, char *argv[])
         return 1;
 
     QFile out;
+#if QT_CONFIG(temporaryfile)
+    QSaveFile binary(outFilename);
+#endif
 
     // open output
     QIODevice::OpenMode mode = QIODevice::NotOpen;
@@ -332,7 +418,17 @@ int runRcc(int argc, char *argv[])
     }
 
 
-    if (outFilename.isEmpty() || outFilename == "-"_L1) {
+    if (largeBinary) {
+#if QT_CONFIG(temporaryfile)
+        if (!binary.open(QIODevice::WriteOnly)) {
+            errorDevice.write(u"Unable to open %1 for writing: %2\n"_s
+                                      .arg(outFilename, binary.errorString()).toUtf8());
+            return 1;
+        }
+#else
+        Q_UNREACHABLE();
+#endif
+    } else if (outFilename.isEmpty() || outFilename == "-"_L1) {
 #ifdef Q_OS_WIN
         // Make sure fwrite to stdout doesn't do LF->CRLF
         if (library.format() == RCCResourceLibrary::Binary)
@@ -403,6 +499,18 @@ int runRcc(int argc, char *argv[])
     }
 
     QFile temp;
+#if QT_CONFIG(temporaryfile)
+    if (largeBinary) {
+        if (!library.output(binary, temp, errorDevice))
+            return 1;
+        if (!binary.commit()) {
+            errorDevice.write(u"Unable to save %1: %2\n"_s
+                                      .arg(outFilename, binary.errorString()).toUtf8());
+            return 1;
+        }
+        return 0;
+    }
+#endif
     if (!tempFilename.isEmpty()) {
         temp.setFileName(tempFilename);
         if (!temp.open(QIODevice::ReadOnly)) {

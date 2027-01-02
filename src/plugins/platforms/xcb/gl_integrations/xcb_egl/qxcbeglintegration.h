@@ -12,6 +12,7 @@
 #include <qpa/qplatformopenglcontext.h>
 #include <QtGui/qpa/qplatformscreen.h>
 #include <QtGui/QScreen>
+#include <QtGui/private/qeglapi_p.h>
 
 #include "qxcbscreen.h"
 
@@ -39,11 +40,13 @@ public:
     bool supportsThreadedOpenGL() const override { return true; }
 
     EGLDisplay eglDisplay() const { return m_egl_display; }
+    const QEglApi &egl() const { return *m_egl; }
 
     bool usingPlatformDisplay() const { return m_using_platform_display; }
 
     xcb_visualid_t getCompatibleVisualId(xcb_screen_t *screen, EGLConfig config) const;
 private:
+    const QEglApi *m_egl = &QEglApi::system();
     QXcbConnection *m_connection;
     EGLDisplay m_egl_display;
     bool m_using_platform_display;

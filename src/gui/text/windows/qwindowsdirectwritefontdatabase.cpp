@@ -54,11 +54,7 @@ QWindowsDirectWriteFontDatabase::QWindowsDirectWriteFontDatabase()
     qCDebug(lcQpaFonts) << "Creating DirectWrite database";
 }
 
-QWindowsDirectWriteFontDatabase::~QWindowsDirectWriteFontDatabase()
-{
-    for (auto it = m_populatedFonts.begin(); it != m_populatedFonts.end(); ++it)
-        it.value()->Release();
-}
+QWindowsDirectWriteFontDatabase::~QWindowsDirectWriteFontDatabase() = default;
 
 QString QWindowsDirectWriteFontDatabase::localeString(IDWriteLocalizedStrings *names,
                                                       wchar_t localeName[])
@@ -110,14 +106,14 @@ QFont::Style QWindowsDirectWriteFontDatabase::fromDirectWriteStyle(DWRITE_FONT_S
 
 void QWindowsDirectWriteFontDatabase::populateFamily(const QString &familyName)
 {
-    auto it = m_populatedFonts.find(familyName);
-    if (it == m_populatedFonts.end() && m_populatedBitmapFonts.contains(familyName)) {
+    const auto it = m_fontFamilies.constFind(familyName.toCaseFolded());
+    if (it == m_fontFamilies.cend() && m_populatedBitmapFonts.contains(familyName)) {
         qCDebug(lcQpaFonts) << "Populating bitmap font" << familyName;
         QWindowsFontDatabase::populateFamily(familyName);
         return;
     }
 
-    IDWriteFontFamily *fontFamily = it != m_populatedFonts.end() ? it.value() : nullptr;
+    IDWriteFontFamily *fontFamily = it != m_fontFamilies.cend() ? it.value().Get() : nullptr;
     if (fontFamily == nullptr) {
         qCWarning(lcQpaFonts) << "Cannot find" << familyName << "in list of fonts";
         return;
@@ -347,8 +343,9 @@ bool QWindowsDirectWriteFontDatabase::supportedWritingSystems(IDWriteFont *font,
 
 bool QWindowsDirectWriteFontDatabase::populateFamilyAliases(const QString &missingFamily)
 {
-    // Skip over implementation in QWindowsFontDatabase
-    return QWindowsFontDatabaseBase::populateFamilyAliases(missingFamily);
+    // A style mismatch in a known family does not require the global alias pass.
+    return !missingFamily.isEmpty() && !isFamilyPopulated(missingFamily)
+            && populateAdditionalFontFamilies();
 }
 
 QFontEngine *QWindowsDirectWriteFontDatabase::fontEngine(const QByteArray &fontData,
@@ -438,72 +435,47 @@ QStringList QWindowsDirectWriteFontDatabase::fallbacksForFamily(const QString &f
     result.append(QWindowsFontDatabaseBase::familiesForScript(script));
     result.append(familyForStyleHint(styleHint));
     result.append(extraTryFontsForFamily(family));
-    result.append(QPlatformFontDatabase::fallbacksForFamily(family, style, styleHint, script));
 
     qCDebug(lcQpaFonts) << __FUNCTION__ << family << style << styleHint
         << script << result;
     return result;
 }
 
-template<typename T>
+template<bool IncludeStyleNames, typename T, typename Register>
 void QWindowsDirectWriteFontDatabase::collectAdditionalNames(T *font,
                                                              wchar_t *defaultLocale,
                                                              wchar_t *englishLocale,
-                                                             std::function<void(const QString &, const QString &)> registerFamily)
+                                                             Register registerFamily)
 {
-    BOOL ok;
-    QString defaultLocaleGdiCompatibleFamilyName;
-    QString englishLocaleGdiCompatibleFamilyName;
+    const auto registerNames = [&](DWRITE_INFORMATIONAL_STRING_ID familyId,
+                                   DWRITE_INFORMATIONAL_STRING_ID styleId) {
+        BOOL exists = false;
+        ComPtr<IDWriteLocalizedStrings> families;
+        if (FAILED(font->GetInformationalStrings(familyId, families.GetAddressOf(), &exists))
+            || !exists) {
+            return;
+        }
 
-    const bool hasDefaultLocale = defaultLocale != nullptr;
-    Q_ASSERT(englishLocale != nullptr);
+        ComPtr<IDWriteLocalizedStrings> styles;
+        if constexpr (IncludeStyleNames) {
+            if (FAILED(font->GetInformationalStrings(styleId, styles.GetAddressOf(), &exists))
+                || !exists) {
+                styles.Reset();
+            }
+        }
+        for (auto *locale : {englishLocale, defaultLocale}) {
+            if (!locale)
+                continue;
+            const QString family = localeString(families.Get(), locale);
+            if (!family.isEmpty())
+                registerFamily(family, styles.Get() ? localeString(styles.Get(), locale) : QString());
+        }
+    };
 
-    IDWriteLocalizedStrings *names = nullptr;
-    if (SUCCEEDED(font->GetInformationalStrings(DWRITE_INFORMATIONAL_STRING_WIN32_FAMILY_NAMES, &names, &ok)) && ok) {
-        defaultLocaleGdiCompatibleFamilyName = hasDefaultLocale ? localeString(names, defaultLocale) : QString();
-        englishLocaleGdiCompatibleFamilyName = localeString(names, englishLocale);
-
-        names->Release();
-    }
-
-    QString defaultLocaleGdiCompatibleStyleName;
-    QString englishLocaleGdiCompatibleStyleName;
-    if (SUCCEEDED(font->GetInformationalStrings(DWRITE_INFORMATIONAL_STRING_WIN32_SUBFAMILY_NAMES, &names, &ok)) && ok) {
-        defaultLocaleGdiCompatibleStyleName = hasDefaultLocale ? localeString(names, defaultLocale) : QString();
-        englishLocaleGdiCompatibleStyleName = localeString(names, englishLocale);
-
-        names->Release();
-    }
-
-    QString defaultLocaleTypographicFamilyName;
-    QString englishLocaleTypographicFamilyName;
-    if (SUCCEEDED(font->GetInformationalStrings(DWRITE_INFORMATIONAL_STRING_TYPOGRAPHIC_FAMILY_NAMES, &names, &ok)) && ok) {
-        defaultLocaleTypographicFamilyName = hasDefaultLocale ? localeString(names, defaultLocale) : QString();
-        englishLocaleTypographicFamilyName = localeString(names, englishLocale);
-
-        names->Release();
-    }
-
-    QString defaultLocaleTypographicStyleName;
-    QString englishLocaleTypographicStyleName;
-    if (SUCCEEDED(font->GetInformationalStrings(DWRITE_INFORMATIONAL_STRING_TYPOGRAPHIC_SUBFAMILY_NAMES, &names, &ok)) && ok) {
-        defaultLocaleTypographicStyleName = hasDefaultLocale ? localeString(names, defaultLocale) : QString();
-        englishLocaleTypographicStyleName = localeString(names, englishLocale);
-
-        names->Release();
-    }
-
-    if (!englishLocaleGdiCompatibleFamilyName.isEmpty())
-        registerFamily(englishLocaleGdiCompatibleFamilyName, englishLocaleGdiCompatibleStyleName);
-
-    if (!defaultLocaleGdiCompatibleFamilyName.isEmpty())
-        registerFamily(defaultLocaleGdiCompatibleFamilyName, defaultLocaleGdiCompatibleStyleName);
-
-    if (!englishLocaleTypographicFamilyName.isEmpty())
-        registerFamily(englishLocaleTypographicFamilyName, englishLocaleTypographicStyleName);
-
-    if (!defaultLocaleTypographicFamilyName.isEmpty())
-        registerFamily(defaultLocaleTypographicFamilyName, defaultLocaleTypographicStyleName);
+    registerNames(DWRITE_INFORMATIONAL_STRING_WIN32_FAMILY_NAMES,
+                  DWRITE_INFORMATIONAL_STRING_WIN32_SUBFAMILY_NAMES);
+    registerNames(DWRITE_INFORMATIONAL_STRING_TYPOGRAPHIC_FAMILY_NAMES,
+                  DWRITE_INFORMATIONAL_STRING_TYPOGRAPHIC_SUBFAMILY_NAMES);
 }
 
 namespace {
@@ -663,7 +635,7 @@ QStringList QWindowsDirectWriteFontDatabase::addApplicationFont(const QByteArray
             if (!defaultLocaleFamilyName.isEmpty())
                 registerFamilyAndStyle(defaultLocaleFamilyName, defaultLocaleStyleName);
 
-            collectAdditionalNames(*face3,
+            collectAdditionalNames<true>(*face3,
                                    hasDefaultLocale ? defaultLocale : nullptr,
                                    englishLocale,
                                    registerFamilyAndStyle);
@@ -707,16 +679,23 @@ static int QT_WIN_CALLBACK populateBitmapFonts(const LOGFONT *logFont,
     return 1; // continue
 }
 
+void QWindowsDirectWriteFontDatabase::registerFamilyName(
+        const QString &familyName, const ComPtr<IDWriteFontFamily2> &family)
+{
+    const QString key = familyName.toCaseFolded();
+    if (m_fontFamilies.contains(key))
+        return;
+    qCDebug(lcQpaFonts) << "Registering font family" << familyName;
+    m_fontFamilies.insert(key, family);
+    registerFontFamily(familyName);
+}
+
 void QWindowsDirectWriteFontDatabase::populateFontDatabase()
 {
     wchar_t defaultLocale[LOCALE_NAME_MAX_LENGTH];
-    bool hasDefaultLocale = GetUserDefaultLocaleName(defaultLocale, LOCALE_NAME_MAX_LENGTH) != 0;
+    const bool hasDefaultLocale = GetUserDefaultLocaleName(defaultLocale, LOCALE_NAME_MAX_LENGTH) != 0;
     wchar_t englishLocale[] = L"en-us";
 
-    const QString defaultFontName = defaultFont().family();
-    const QString systemDefaultFontName = systemDefaultFont().family();
-
-    DirectWriteScope<IDWriteFontCollection2> fontCollection;
     DirectWriteScope<IDWriteFactory6> factory6;
     if (FAILED(data()->directWriteFactory->QueryInterface(__uuidof(IDWriteFactory6),
                                                           reinterpret_cast<void **>(&factory6)))) {
@@ -724,76 +703,77 @@ void QWindowsDirectWriteFontDatabase::populateFontDatabase()
         return;
     }
 
-    if (SUCCEEDED(factory6->GetSystemFontCollection(false,
-                                                    DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC,
-                                                    &fontCollection))) {
-        QSet<QString> registeredFamilies;
-        for (uint i = 0; i < fontCollection->GetFontFamilyCount(); ++i) {
-            DirectWriteScope<IDWriteFontFamily2> fontFamily;
-            if (SUCCEEDED(fontCollection->GetFontFamily(i, &fontFamily))) {
-                auto registerFamily = [&](const QString &familyName, const QString &styleName) {
-                    Q_UNUSED(styleName);
-                    if (registeredFamilies.contains(familyName))
-                        return;
-                    registeredFamilies.insert(familyName);
+    if (FAILED(factory6->GetSystemFontCollection(false, DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC,
+                                                m_fontCollection.GetAddressOf()))) {
+        return;
+    }
 
-                    qCDebug(lcQpaFonts) << "Registering font family" << familyName;
-                    registerFontFamily(familyName);
-                    m_populatedFonts.insert(familyName, *fontFamily);
-                    fontFamily->AddRef();
+    // Enumerate family names only. Most text requests do not need legacy names
+    // from each face, nor bitmap fonts from the GDI collection.
+    const uint familyCount = m_fontCollection->GetFontFamilyCount();
+    for (uint i = 0; i < familyCount; ++i) {
+        ComPtr<IDWriteFontFamily2> family;
+        ComPtr<IDWriteLocalizedStrings> names;
+        if (FAILED(m_fontCollection->GetFontFamily(i, family.GetAddressOf()))
+            || FAILED(family->GetFamilyNames(names.GetAddressOf()))) {
+            continue;
+        }
+        for (auto *locale : {hasDefaultLocale ? defaultLocale : nullptr, englishLocale}) {
+            if (!locale)
+                continue;
+            const QString familyName = localeString(names.Get(), locale);
+            if (!familyName.isEmpty())
+                registerFamilyName(familyName, family);
+        }
+    }
+}
 
-                    if (familyName == defaultFontName
-                        && defaultFontName != systemDefaultFontName) {
-                        qCDebug(lcQpaFonts) << "Adding default font" << systemDefaultFontName
-                                            << "as alternative to" << familyName;
+bool QWindowsDirectWriteFontDatabase::populateAdditionalFontFamilies()
+{
+    if (!m_pendingAdditionalFamilies)
+        return false;
+    m_pendingAdditionalFamilies = false;
 
-                        m_populatedFonts.insert(systemDefaultFontName, *fontFamily);
-                        fontFamily->AddRef();
-                    }
-                };
+    qCDebug(lcQpaFonts) << "Populating additional DirectWrite font family names";
+    if (m_fontCollection.Get()) {
+        wchar_t defaultLocale[LOCALE_NAME_MAX_LENGTH];
+        const bool hasDefaultLocale =
+                GetUserDefaultLocaleName(defaultLocale, LOCALE_NAME_MAX_LENGTH) != 0;
+        wchar_t englishLocale[] = L"en-us";
+        const uint familyCount = m_fontCollection->GetFontFamilyCount();
+        for (uint i = 0; i < familyCount; ++i) {
+            ComPtr<IDWriteFontFamily2> family;
+            if (FAILED(m_fontCollection->GetFontFamily(i, family.GetAddressOf())))
+                continue;
 
-                QString defaultLocaleName;
-                QString englishLocaleName;
-                DirectWriteScope<IDWriteLocalizedStrings> names;
-                if (SUCCEEDED(fontFamily->GetFamilyNames(&names))) {
-                    if (hasDefaultLocale)
-                        defaultLocaleName = localeString(*names, defaultLocale);
-                    englishLocaleName = localeString(*names, englishLocale);
-                }
-
-                {
-                    if (!defaultLocaleName.isEmpty())
-                        registerFamily(defaultLocaleName, QString{});
-                }
-
-                {
-                    if (!englishLocaleName.isEmpty())
-                        registerFamily(englishLocaleName, QString{});
-                }
-
-                for (uint j = 0; j < fontFamily->GetFontCount(); ++j) {
-                    DirectWriteScope<IDWriteFont3> font;
-                    if (SUCCEEDED(fontFamily->GetFont(j, &font))) {
-                        collectAdditionalNames(*font,
-                                               hasDefaultLocale ? defaultLocale : nullptr,
-                                               englishLocale,
-                                               registerFamily);
-                    }
+            const auto registerName = [&](const QString &familyName, const QString &) {
+                registerFamilyName(familyName, family);
+            };
+            const uint fontCount = family->GetFontCount();
+            for (uint j = 0; j < fontCount; ++j) {
+                ComPtr<IDWriteFont3> font;
+                if (SUCCEEDED(family->GetFont(j, font.GetAddressOf()))) {
+                    collectAdditionalNames<false>(font.Get(),
+                                                  hasDefaultLocale ? defaultLocale : nullptr,
+                                                  englishLocale, registerName);
                 }
             }
         }
+        m_fontCollection.Reset();
     }
 
-    // Since bitmap fonts are not supported by DirectWrite, we need to populate these as well
-    {
-        HDC dummy = GetDC(0);
-        LOGFONT lf;
+    // GDI bitmap names are considered only after all DirectWrite names,
+    // including the compatibility names, have been registered.
+    if (HDC dummy = GetDC(nullptr)) {
+        LOGFONT lf = {};
         lf.lfCharSet = DEFAULT_CHARSET;
-        lf.lfFaceName[0] = 0;
-        lf.lfPitchAndFamily = 0;
         EnumFontFamiliesEx(dummy, &lf, populateBitmapFonts, reinterpret_cast<intptr_t>(this), 0);
-        ReleaseDC(0, dummy);
+        ReleaseDC(nullptr, dummy);
     }
+    // Preferred fallbacks that were previously unknown can now be found
+    // without going through the last-resort search on subsequent requests.
+    QFontDatabasePrivate::instance()->fallbacksCache.clear();
+    return true;
 }
 
 bool QWindowsDirectWriteFontDatabase::supportsVariableApplicationFonts() const
@@ -812,10 +792,10 @@ void QWindowsDirectWriteFontDatabase::invalidate()
 {
     QWindowsFontDatabase::invalidate();
 
-    for (IDWriteFontFamily *value : m_populatedFonts)
-        value->Release();
-    m_populatedFonts.clear();
-    m_populatedFonts.squeeze();
+    m_fontCollection.Reset();
+    m_fontFamilies.clear();
+    m_fontFamilies.squeeze();
+    m_pendingAdditionalFamilies = true;
 
     m_populatedBitmapFonts.clear();
     m_populatedBitmapFonts.squeeze();

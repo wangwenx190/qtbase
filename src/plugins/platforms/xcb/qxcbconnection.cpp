@@ -3,6 +3,7 @@
 // Qt-Security score:significant reason:default
 
 #include <QtGui/private/qguiapplication_p.h>
+#include <QtGui/private/qeglselection_p.h>
 #include <QtCore/QDebug>
 #include <QtCore/QCoreApplication>
 
@@ -1148,15 +1149,20 @@ QXcbGlIntegration *QXcbConnection::glIntegration() const
         return m_glIntegration;
 
     QStringList glIntegrationNames;
-    glIntegrationNames << QStringLiteral("xcb_glx") << QStringLiteral("xcb_egl");
-    QString glIntegrationName = QString::fromLocal8Bit(qgetenv("QT_XCB_GL_INTEGRATION"));
-    if (!glIntegrationName.isEmpty()) {
-        qCDebug(lcQpaGl) << "QT_XCB_GL_INTEGRATION is set to" << glIntegrationName;
-        if (glIntegrationName != "none"_L1) {
-            glIntegrationNames.removeAll(glIntegrationName);
-            glIntegrationNames.prepend(glIntegrationName);
-        } else {
-            glIntegrationNames.clear();
+    const auto eglMode = q_linuxEglMode();
+    if (eglMode == QLinuxEglMode::Angle) {
+        glIntegrationNames << QStringLiteral("xcb_egl");
+    } else if (eglMode == QLinuxEglMode::System) {
+        glIntegrationNames << QStringLiteral("xcb_glx") << QStringLiteral("xcb_egl");
+        const QString glIntegrationName = qEnvironmentVariable("QT_XCB_GL_INTEGRATION");
+        if (!glIntegrationName.isEmpty()) {
+            qCDebug(lcQpaGl) << "QT_XCB_GL_INTEGRATION is set to" << glIntegrationName;
+            if (glIntegrationName != "none"_L1) {
+                glIntegrationNames.removeAll(glIntegrationName);
+                glIntegrationNames.prepend(glIntegrationName);
+            } else {
+                glIntegrationNames.clear();
+            }
         }
     }
 
@@ -1170,8 +1176,12 @@ QXcbGlIntegration *QXcbConnection::glIntegration() const
                 m_glIntegration = nullptr;
             }
         }
-        if (!m_glIntegration)
-            qCDebug(lcQpaGl) << "Failed to create xcb gl-integration";
+        if (!m_glIntegration) {
+            if (eglMode == QLinuxEglMode::Angle)
+                qCWarning(lcQpaGl) << "Failed to initialize ANGLE on X11";
+            else
+                qCDebug(lcQpaGl) << "Failed to create xcb gl-integration";
+        }
     }
 
     m_glIntegrationInitialized = true;

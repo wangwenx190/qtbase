@@ -44,6 +44,7 @@
 #endif
 
 #include <qtgui_tracepoints_p.h>
+#include <private/qcmyk_p.h>
 
 #include <memory>
 
@@ -51,7 +52,6 @@
 #define QT_XFORM_TYPE_LSBFIRST 1
 
 QT_BEGIN_NAMESPACE
-class QCmyk32;
 
 using namespace Qt::StringLiterals;
 
@@ -1886,6 +1886,12 @@ void QImage::fill(const QColor &color)
     if (!d)
         return;
 
+    // QPainter does not support CMYK targets. Avoid losing the K channel
+    // to an intermediate RGB representation, even for a single pixel.
+    if (d->format == Format_CMYK8888) {
+        fill(QCmyk32::fromColor(color).toUint());
+        return;
+    }
     QRgba64 opaque = color.rgba64();
     opaque.setAlpha(65535);
     switch (d->format) {
@@ -2748,6 +2754,8 @@ QColor QImage::pixelColor(int x, int y) const
     QRgba64 c;
     const uchar * s = constScanLine(y);
     switch (d->format) {
+    case Format_CMYK8888:
+        return reinterpret_cast<const QCmyk32 *>(s)[x].toColor();
     case Format_BGR30:
     case Format_A2BGR30_Premultiplied:
         c = qConvertA2rgb30ToRgb64<PixelOrderBGR>(reinterpret_cast<const quint32 *>(s)[x]);
@@ -2843,6 +2851,11 @@ void QImage::setPixelColor(int x, int y, const QColor &color)
         return;
     }
 
+    if (d->format == Format_CMYK8888) {
+        if (auto *line = scanLine(y))
+            reinterpret_cast<QCmyk32 *>(line)[x] = QCmyk32::fromColor(color);
+        return;
+    }
     // QColor is always unpremultiplied
     QRgba64 c = color.rgba64();
     if (!hasAlphaChannel())

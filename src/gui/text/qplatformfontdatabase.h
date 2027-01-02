@@ -103,11 +103,21 @@ public:
                              const QSupportedWritingSystems &writingSystems, void *handle);
 
     static void registerFontFamily(const QString &familyName);
+    static QString registerFontFamily(const QString &familyName, const QString &foundryName);
     static void registerAliasToFontFamily(const QString &familyName, const QString &alias);
 
     static void repopulateFontDatabase();
 
     static bool isFamilyPopulated(const QString &familyName);
+
+    // Called with the font database locked, after populateFontDatabase(),
+    // when matching or enumeration needs names omitted by that initial pass.
+    // Returns true if the database should be queried again.
+    virtual bool populateAdditionalFontFamilies() { return false; }
+
+    // The backend's preferred fallback list can be tried before the generic
+    // search through every installed family.
+    virtual bool hasDeferredFontFallbacks() const { return false; }
 };
 
 QT_END_NAMESPACE

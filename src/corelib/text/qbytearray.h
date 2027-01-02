@@ -47,6 +47,7 @@ QT_BEGIN_NAMESPACE
 
 class QString;
 class QDataStream;
+class QIODevice;
 
 using QByteArrayData = QArrayDataPointer<char>;
 
@@ -802,12 +803,35 @@ Q_CORE_EXPORT QDataStream &operator>>(QDataStream &, QByteArray &);
 #endif
 
 #ifndef QT_NO_COMPRESS
+enum class QCompressionAlgorithm { Zstd, Lzma, Lzma2 };
+
 Q_CORE_EXPORT QByteArray qCompress(const uchar* data, qsizetype nbytes, int compressionLevel = -1);
 Q_CORE_EXPORT QByteArray qUncompress(const uchar* data, qsizetype nbytes);
+Q_CORE_EXPORT QByteArray qCompress(const uchar *data, qsizetype nbytes,
+                                  QCompressionAlgorithm algorithm, int compressionLevel = -1);
+Q_CORE_EXPORT QByteArray qUncompress(const uchar *data, qsizetype nbytes,
+                                    QCompressionAlgorithm algorithm);
 inline QByteArray qCompress(const QByteArray& data, int compressionLevel = -1)
 { return qCompress(reinterpret_cast<const uchar *>(data.constData()), data.size(), compressionLevel); }
 inline QByteArray qUncompress(const QByteArray& data)
 { return qUncompress(reinterpret_cast<const uchar*>(data.constData()), data.size()); }
+inline QByteArray qCompress(const QByteArray &data, QCompressionAlgorithm algorithm,
+                            int compressionLevel = -1)
+{
+    return qCompress(reinterpret_cast<const uchar *>(data.constData()), data.size(), algorithm,
+                     compressionLevel);
+}
+inline QByteArray qUncompress(const QByteArray &data, QCompressionAlgorithm algorithm)
+{
+    return qUncompress(reinterpret_cast<const uchar *>(data.constData()), data.size(), algorithm);
+}
+
+Q_CORE_EXPORT bool qCompressStream(QIODevice &source, QIODevice &destination,
+                                   QCompressionAlgorithm algorithm = QCompressionAlgorithm::Zstd,
+                                   int compressionLevel = -1, QString *errorMessage = nullptr);
+Q_CORE_EXPORT bool qUncompressStream(QIODevice &source, QIODevice &destination,
+                                     QCompressionAlgorithm algorithm = QCompressionAlgorithm::Zstd,
+                                     QString *errorMessage = nullptr);
 #endif
 
 Q_DECLARE_SHARED(QByteArray)

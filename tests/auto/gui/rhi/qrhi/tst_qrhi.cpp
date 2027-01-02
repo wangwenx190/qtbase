@@ -78,6 +78,7 @@ private slots:
     void nativeTexture();
     void nativeBuffer_data();
     void nativeBuffer();
+    void resourceUpdateBatchPool();
     void resourceUpdateBatchBuffer_data();
     void resourceUpdateBatchBuffer();
     void resourceUpdateBatchBufferCopy_data();
@@ -1401,6 +1402,37 @@ static bool submitResourceUpdates(QRhi *rhi, QRhiResourceUpdateBatch *batch)
     cb->resourceUpdate(batch);
     rhi->endOffscreenFrame();
     return true;
+}
+
+void tst_QRhi::resourceUpdateBatchPool()
+{
+    QRhiNullInitParams params;
+    QScopedPointer<QRhi> rhi(QRhi::create(QRhi::Null, &params));
+    QVERIFY(rhi);
+    QRhiResourceUpdateBatch *batches[64];
+    QSet<QRhiResourceUpdateBatch *> distinct;
+    for (auto &batch : batches) {
+        batch = rhi->nextResourceUpdateBatch();
+        QVERIFY(batch);
+        distinct.insert(batch);
+    }
+    QCOMPARE(distinct.size(), 64);
+    batches[0]->release();
+    batches[63]->release();
+    QCOMPARE(rhi->nextResourceUpdateBatch(), batches[0]);
+    QCOMPARE(rhi->nextResourceUpdateBatch(), batches[63]);
+    for (auto *batch : batches)
+        batch->release();
+
+    QScopedPointer<QRhiBuffer> buf(rhi->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::VertexBuffer, 2048));
+    QVERIFY(buf->create());
+    QByteArray payload(2048, 'x');
+    payload.reserve(2 * 1024 * 1024);
+    auto *batch = rhi->nextResourceUpdateBatch();
+    batch->updateDynamicBuffer(buf.data(), 0, payload);
+    QVERIFY(!payload.isDetached());
+    batch->release();
+    QVERIFY(payload.isDetached());
 }
 
 void tst_QRhi::resourceUpdateBatchBuffer_data()
@@ -5186,11 +5218,20 @@ void tst_QRhi::renderToTextureMultipleUniformBuffersAndDynamicOffset()
 
     const QRhiShaderResourceBinding::StageFlags commonVisibility = QRhiShaderResourceBinding::VertexStage | QRhiShaderResourceBinding::FragmentStage;
     QScopedPointer<QRhiShaderResourceBindings> srb(rhi->newShaderResourceBindings());
-    srb->setBindings({
-                         QRhiShaderResourceBinding::uniformBufferWithDynamicOffset(0, commonVisibility, ubuf.get(), 64),
-                         QRhiShaderResourceBinding::uniformBufferWithDynamicOffset(1, commonVisibility, ubuf2.get(), 4),
-                         QRhiShaderResourceBinding::sampledTexture(2, QRhiShaderResourceBinding::FragmentStage, inputTexture.get(), sampler.get())
-                     });
+    QList<QRhiShaderResourceBinding> bindings = {
+        QRhiShaderResourceBinding::uniformBufferWithDynamicOffset(0, commonVisibility, ubuf.get(), 64),
+        QRhiShaderResourceBinding::uniformBufferWithDynamicOffset(1, commonVisibility, ubuf2.get(), 4),
+        QRhiShaderResourceBinding::sampledTexture(2, QRhiShaderResourceBinding::FragmentStage,
+                                                  inputTexture.get(), sampler.get())
+    };
+    // Exercise the maximum number of dynamic offsets on D3D11. Only
+    // the first two buffers are referenced by the shaders.
+    if (impl == QRhi::D3D11) {
+        for (int i = 3; i <= 8; ++i)
+            bindings.append(QRhiShaderResourceBinding::uniformBufferWithDynamicOffset(
+                    i, commonVisibility, ubuf.get(), 64));
+    }
+    srb->setBindings(bindings.cbegin(), bindings.cend());
     QVERIFY(srb->create());
 
     QScopedPointer<QRhiGraphicsPipeline> pipeline(rhi->newGraphicsPipeline());
@@ -5224,7 +5265,11 @@ void tst_QRhi::renderToTextureMultipleUniformBuffersAndDynamicOffset()
         { 0, quint32(ubufElemSize * 2) },
         { 1, quint32(ubuf2ElemSize * 3) },
     };
-    cb->setShaderResources(srb.get(), 2, dynamicOffset.constData());
+    if (impl == QRhi::D3D11) {
+        for (int i = 3; i <= 8; ++i)
+            dynamicOffset.append({i, 0});
+    }
+    cb->setShaderResources(srb.get(), int(dynamicOffset.size()), dynamicOffset.constData());
 
     cb->setViewport({ 0, 0, float(texture->pixelSize().width()), float(texture->pixelSize().height()) });
     QRhiCommandBuffer::VertexInput vbindings(vbuf.get(), 0);

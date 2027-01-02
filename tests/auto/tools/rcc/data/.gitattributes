@@ -1,2 +1,2 @@
 # Keep parentdir.txt with LF line endings
-parentdir.txt           -text
+parentdir.txt           text eol=lf

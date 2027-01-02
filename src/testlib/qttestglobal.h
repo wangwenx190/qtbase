@@ -8,6 +8,9 @@
 #include <QtTest/qttestlib-config.h>
 #include <QtTest/qttestexports.h>
 
+// Keep QT_CONFIG(testlib_selfcover) usable without exposing a build option.
+#define QT_FEATURE_testlib_selfcover -1
+
 QT_BEGIN_NAMESPACE
 
 #if (defined Q_CC_HPACC) && (defined __ia64)

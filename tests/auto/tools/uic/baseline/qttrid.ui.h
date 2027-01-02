@@ -123,7 +123,7 @@ public:
         indexButton = new QToolButton(actionGroupBox);
         indexButton->setObjectName("indexButton");
         QIcon icon;
-        icon.addFile(QString::fromUtf8(":/remotecontrol/enter.png"), QSize(), QIcon::Mode::Normal, QIcon::State::Off);
+        icon.addFile(QStringLiteral(":/remotecontrol/enter.png"), QSize(), QIcon::Mode::Normal, QIcon::State::Off);
         indexButton->setIcon(icon);
 
         hboxLayout->addWidget(indexButton);

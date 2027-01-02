@@ -468,7 +468,7 @@ bool QObjectPrivate::isSignalConnected(uint signalIndex, bool checkDeclarative) 
     if (signalVector->at(-1).first.loadRelaxed())
         return true;
 
-    if (signalIndex < uint(cd->signalVectorCount())) {
+    if (signalIndex < uint(signalVector->count())) {
         const QObjectPrivate::Connection *c = signalVector->at(signalIndex).first.loadRelaxed();
         while (c) {
             if (c->receiver.loadRelaxed())
@@ -491,7 +491,7 @@ bool QObjectPrivate::maybeSignalConnected(uint signalIndex) const
     if (signalVector->at(-1).first.loadAcquire())
         return true;
 
-    if (signalIndex < uint(cd->signalVectorCount())) {
+    if (signalIndex < uint(signalVector->count())) {
         const QObjectPrivate::Connection *c = signalVector->at(signalIndex).first.loadAcquire();
         return c != nullptr;
     }
@@ -596,8 +596,7 @@ QQueuedMetaCallEvent::QQueuedMetaCallEvent(ushort method_offset, ushort method_r
                                            const QtPrivate::QMetaTypeInterface * const *argTypes,
                                            const void * const *argValues)
     : QMetaCallEvent(sender, signalId, {nullptr, nullptr, callFunction, argCount,
-                     method_offset, method_relative}),
-      prealloc_()
+                     method_offset, method_relative})
 {
     copyArgValues(argCount, argTypes, argValues);
 }
@@ -612,8 +611,7 @@ QQueuedMetaCallEvent::QQueuedMetaCallEvent(QtPrivate::QSlotObjectBase *slotObj,
                                            const QtPrivate::QMetaTypeInterface * const *argTypes,
                                            const void * const *argValues)
     : QMetaCallEvent(sender, signalId, {QtPrivate::SlotObjUniquePtr(slotObj), nullptr, nullptr, argCount,
-                     0, ushort(-1)}),
-      prealloc_()
+                     0, ushort(-1)})
 {
     if (d.slotObj_)
         d.slotObj_->ref();
@@ -630,8 +628,7 @@ QQueuedMetaCallEvent::QQueuedMetaCallEvent(QtPrivate::SlotObjUniquePtr slotObj,
                                            const QtPrivate::QMetaTypeInterface * const *argTypes,
                                            const void * const *argValues)
     : QMetaCallEvent(sender, signalId, {std::move(slotObj), nullptr, nullptr, argCount,
-                     0, ushort(-1)}),
-      prealloc_()
+                     0, ushort(-1)})
 {
     copyArgValues(argCount, argTypes, argValues);
 }
@@ -643,7 +640,7 @@ QQueuedMetaCallEvent::~QQueuedMetaCallEvent()
 {
     const QMetaType *t = reinterpret_cast<QMetaType *>(d.args_ + d.nargs_);
     int inplaceIndex = 0;
-    for (int i = 0; i < d.nargs_; ++i) {
+    for (int i = 1; i < d.nargs_; ++i) {
         if (t[i].isValid() && d.args_[i]) {
             if (typeFitsInPlace(t[i]) && inplaceIndex < InplaceValuesCapacity) {
                 // Only destruct
@@ -4275,10 +4272,6 @@ static void queued_activate(QObject *sender, int signal, QObjectPrivate::Connect
     }
     if (argumentTypes == &DIRECT_CONNECTION_ONLY) // cannot activate
         return;
-    int nargs = 1; // include return type
-    while (argumentTypes[nargs - 1])
-        ++nargs;
-
     QMutexLocker locker(signalSlotLock(c->receiver.loadRelaxed()));
     QObject *receiver = c->receiver.loadRelaxed();
     if (!receiver) {
@@ -4288,19 +4281,21 @@ static void queued_activate(QObject *sender, int signal, QObjectPrivate::Connect
 
     // The receiver's destructor may modify c once we unlock, so we must not
     // read c->isSlotObject or c->slotObj again after this point.
-    QtPrivate::QSlotObjectBase *slotObj = c->isSlotObject ? c->slotObj : nullptr;
-    SlotObjectGuard slotObjectGuard { slotObj };
+    // Transfer the reference acquired under the lock directly into the
+    // event. It remains valid across disconnects during argument copying.
+    QtPrivate::SlotObjUniquePtr slotObj(c->isSlotObject ? c->slotObj : nullptr);
+    if (slotObj)
+        slotObj->ref();
     locker.unlock();
 
     QVarLengthArray<const QtPrivate::QMetaTypeInterface *, 16> argTypes;
-    argTypes.reserve(nargs);
     argTypes.emplace_back(nullptr); // return type
-    for (int n = 1; n < nargs; ++n) {
-        argTypes.emplace_back(QMetaType(argumentTypes[n - 1]).iface()); // convert type ids to QMetaTypeInterfaces
-    }
+    for (const int *type = argumentTypes; *type; ++type)
+        argTypes.emplace_back(QMetaType(*type).iface());
+    const int nargs = int(argTypes.size());
 
     auto ev = slotObj ?
-        std::make_unique<QQueuedMetaCallEvent>(slotObj,
+        std::make_unique<QQueuedMetaCallEvent>(std::move(slotObj),
                                                sender, signal, nargs, argTypes.data(), argv) :
         std::make_unique<QQueuedMetaCallEvent>(c->method_offset, c->method_relative, c->callFunction,
                                                sender, signal, nargs, argTypes.data(), argv);
@@ -4336,7 +4331,11 @@ void doActivate(QObject *sender, int signal_index, void **argv)
                                                 signal_index, argv);
     }
 
-    const QSignalSpyCallbackSet *signal_spy_set = callbacks_enabled ? qt_signal_spy_callback_set.loadAcquire() : nullptr;
+    // A declarative handler may have removed the spy since activate().
+    static constexpr QSignalSpyCallbackSet noCallbacks{};
+    const auto *signal_spy_set = callbacks_enabled ? qt_signal_spy_callback_set.loadAcquire() : nullptr;
+    if (callbacks_enabled && !signal_spy_set)
+        signal_spy_set = &noCallbacks;
 
     void *empty_argv[] = { nullptr };
     if (!argv)
@@ -4345,27 +4344,36 @@ void doActivate(QObject *sender, int signal_index, void **argv)
     bool senderDeleted = false;
     {
     QObjectPrivate::ConnectionDataPointer connections(sp->connections.loadAcquire());
-    if (!connections || !sp->maybeSignalConnected(signal_index)) {
-        // The possible declarative connection is done, and nothing else is connected
-        if (callbacks_enabled && signal_spy_set->signal_begin_callback != nullptr)
+    if constexpr (callbacks_enabled) {
+        // A spy may connect or disconnect slots, so select the list only
+        // after its callback, preserving the empty-signal notification.
+        const bool connected = connections && sp->maybeSignalConnected(signal_index);
+        if (signal_spy_set->signal_begin_callback)
             signal_spy_set->signal_begin_callback(sender, signal_index, argv);
-        if (callbacks_enabled && signal_spy_set->signal_end_callback != nullptr)
-            signal_spy_set->signal_end_callback(sender, signal_index);
+        if (!connected) {
+            if (signal_spy_set->signal_end_callback)
+                signal_spy_set->signal_end_callback(sender, signal_index);
+            return;
+        }
+    } else if (!connections) {
         return;
     }
 
-    if (callbacks_enabled && signal_spy_set->signal_begin_callback != nullptr)
-        signal_spy_set->signal_begin_callback(sender, signal_index, argv);
-
-    // loadAcquire pairs with the storeRelease in resizeSignalVector(), ensuring
-    // that all writes to the new SignalVector's contents are visible here.
-    QObjectPrivate::SignalVector *signalVector = connections->signalVector.loadAcquire();
-
-    const QObjectPrivate::ConnectionList *list;
-    if (signal_index < signalVector->count())
-        list = &signalVector->at(signal_index);
-    else
-        list = &signalVector->at(-1);
+    // The ConnectionDataPointer pins the vector and its orphaned nodes.
+    // Pair with resizeSignalVector's storeRelease and reuse the first
+    // connection instead of doing a separate maybeSignalConnected walk.
+    auto *signalVector = connections->signalVector.loadAcquire();
+    if (!signalVector)
+        return;
+    const auto *all = &signalVector->at(-1);
+    const auto *list = signal_index < signalVector->count() ? &signalVector->at(signal_index) : all;
+    auto *c = list->first.loadAcquire();
+    if (!c && list != all) {
+        list = all;
+        c = list->first.loadAcquire();
+    }
+    if (!callbacks_enabled && !c)
+        return;
 
     Qt::HANDLE currentThreadId = QThread::currentThreadId();
     bool inSenderThread = currentThreadId == QObjectPrivate::get(sender)->threadData.loadRelaxed()->threadId.loadRelaxed();
@@ -4374,9 +4382,8 @@ void doActivate(QObject *sender, int signal_index, void **argv)
     // during the signal emission are not emitted in this emission.
     uint highestConnectionId = connections->currentConnectionId.loadRelaxed();
     do {
-        QObjectPrivate::Connection *c = list->first.loadAcquire();
         if (!c)
-            continue;
+            break;
 
         do {
             QObject * const receiver = c->receiver.loadRelaxed();
@@ -4477,9 +4484,11 @@ void doActivate(QObject *sender, int signal_index, void **argv)
             }
         } while ((c = c->nextConnectionList.loadAcquire()) != nullptr && c->id.loadAcquire() <= highestConnectionId);
 
-    } while (list != &signalVector->at(-1) &&
-        //start over for all signals;
-        ((list = &signalVector->at(-1)), true));
+        if (list == all)
+            break;
+        list = all;
+        c = list->first.loadAcquire();
+    } while (c);
 
         if (connections->currentConnectionId.loadRelaxed() == 0)
             senderDeleted = true;

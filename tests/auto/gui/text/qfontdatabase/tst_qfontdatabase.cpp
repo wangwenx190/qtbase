@@ -16,6 +16,17 @@
 
 #include <QtGui/private/qguiapplication_p.h>
 
+#if defined(Q_OS_WIN) && QT_CONFIG(directwrite3)
+#include <QtGui/private/qwindowsdirectwritefontdatabase_p.h>
+#endif
+
+#ifdef QT_TEST_FONTCONFIG
+#include <QFile>
+#include <QTemporaryDir>
+#include <fontconfig/fontconfig.h>
+#include <memory>
+#endif
+
 using namespace Qt::StringLiterals;
 
 Q_LOGGING_CATEGORY(lcTests, "qt.text.tests")
@@ -50,7 +61,11 @@ private slots:
     void addTwoAppFontsFromFamily();
 
     void aliases();
+#ifdef QT_TEST_FONTCONFIG
+    void fontconfigLazyFamilies();
+#endif
     void fallbackFonts();
+    void fallbackCandidateDoesNotSubstitute();
 
     void condensedFontWidth();
     void condensedFontWidthNoFontMerging();
@@ -69,6 +84,9 @@ private slots:
 
 #ifdef Q_OS_WIN
     void findCourier();
+#if QT_CONFIG(directwrite3)
+    void directWriteDeferredFamilyNames();
+#endif
 #endif
 
     void addApplicationFontFallback();
@@ -342,6 +360,142 @@ void tst_QFontDatabase::aliases()
     QVERIFY(QFontDatabase::hasFamily(alias));
 }
 
+#ifdef QT_TEST_FONTCONFIG
+void tst_QFontDatabase::fontconfigLazyFamilies()
+{
+    const QString platform = QGuiApplication::platformName();
+    if (platform != u"xcb" && platform != u"offscreen" && !platform.startsWith(u"wayland"))
+        QSKIP("This test needs a platform using Fontconfig.");
+
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString regularPath = directory.filePath(u"regular.ttf"_s);
+    const QString italicPath = directory.filePath(u"italic.ttf"_s);
+    const QString unrelatedPath = directory.filePath(u"unrelated.ttf"_s);
+    QVERIFY(QFile::copy(m_testFont, regularPath));
+    QVERIFY(QFile::copy(m_testFontItalic, italicPath));
+    QVERIFY(QFile::copy(m_fallbackFont, unrelatedPath));
+
+    using Config = std::unique_ptr<FcConfig, decltype(&FcConfigDestroy)>;
+    using Pattern = std::unique_ptr<FcPattern, decltype(&FcPatternDestroy)>;
+    const Config previous(FcConfigReference(nullptr), FcConfigDestroy);
+    QVERIFY(previous);
+    const Config config(FcConfigCreate(), FcConfigDestroy);
+    QVERIFY(config && FcConfigBuildFonts(config.get()));
+    FcFontSet *fontSet = FcConfigGetFonts(config.get(), FcSetSystem);
+    QVERIFY(fontSet);
+
+    const auto queryFont = [&config](const QString &fileName) -> Pattern {
+        const QByteArray file = QFile::encodeName(fileName);
+        Pattern pattern(nullptr, FcPatternDestroy);
+        if (FcConfigAppFontAddFile(config.get(), reinterpret_cast<const FcChar8 *>(file.constData()))) {
+            const FcFontSet *appFonts = FcConfigGetFonts(config.get(), FcSetApplication);
+            if (appFonts && appFonts->nfont > 0)
+                pattern.reset(FcPatternDuplicate(appFonts->fonts[0]));
+        }
+        FcConfigAppFontClear(config.get());
+        return pattern;
+    };
+    const auto addString = [](FcPattern *pattern, const char *object, const char *value) {
+        return FcPatternAddString(pattern, object, reinterpret_cast<const FcChar8 *>(value));
+    };
+    const auto primaryName = [](FcPattern *pattern) {
+        FcChar8 *name = nullptr;
+        FcPatternGetString(pattern, FC_FAMILY, 0, &name);
+        return QString::fromUtf8(reinterpret_cast<const char *>(name));
+    };
+
+    auto regular = queryFont(regularPath);
+    auto italic = queryFont(italicPath);
+    auto unrelated = queryFont(unrelatedPath);
+    QVERIFY(regular && italic && unrelated);
+    const QString family = primaryName(regular.get());
+    const QString unrelatedFamily = primaryName(unrelated.get());
+    QVERIFY(!family.isEmpty() && !unrelatedFamily.isEmpty());
+    QCOMPARE(primaryName(italic.get()), family);
+    for (FcPattern *font : { regular.get(), italic.get() }) {
+        // Make the fixture's language/alternate-name indices independent of
+        // the font's name table and the Fontconfig default locale.
+        FcPatternDel(font, FC_FAMILY);
+        FcPatternDel(font, FC_FAMILYLANG);
+        FcPatternDel(font, FC_STYLE);
+        FcPatternDel(font, FC_FOUNDRY);
+        QVERIFY(addString(font, FC_FAMILY, family.toUtf8().constData()));
+        QVERIFY(addString(font, FC_FAMILYLANG, "en"));
+    }
+    QVERIFY(addString(regular.get(), FC_STYLE, "Regular"));
+    QVERIFY(addString(regular.get(), FC_FAMILY, "Lazy Qt Subfamily"));
+    QVERIFY(addString(regular.get(), FC_FAMILYLANG, "en"));
+    QVERIFY(addString(regular.get(), FC_STYLE, "Subfamily Style"));
+    const QString localizedAlias = u"Qt 字体"_s;
+    QVERIFY(addString(regular.get(), FC_FAMILY, localizedAlias.toUtf8().constData()));
+    QVERIFY(addString(regular.get(), FC_FAMILYLANG, "zxx"));
+    QVERIFY(addString(regular.get(), FC_FOUNDRY, "Fixture One"));
+    QVERIFY(addString(italic.get(), FC_STYLE, "Italic"));
+    QVERIFY(addString(italic.get(), FC_FOUNDRY, "Fixture Two"));
+    for (auto *font : { &regular, &italic, &unrelated }) {
+        QVERIFY(FcFontSetAdd(fontSet, font->get()));
+        font->release();
+    }
+
+    QVERIFY(FcConfigSetCurrent(config.get()));
+    const auto restoreConfig = qScopeGuard([&] {
+        FcConfigSetCurrent(previous.get());
+        QPlatformFontDatabase::repopulateFontDatabase();
+    });
+    QPlatformFontDatabase::repopulateFontDatabase();
+
+    const QString subfamily = u"Lazy Qt Subfamily"_s;
+    const QString regularFamily = family + u" [Fixture One]";
+    const QStringList families = QFontDatabase::families();
+    QVERIFY(families.contains(regularFamily));
+    QVERIFY(families.contains(family + u" [Fixture Two]"));
+    QVERIFY(families.contains(subfamily));
+    QVERIFY(!families.contains(localizedAlias));
+    QVERIFY(QFontDatabase::hasFamily(localizedAlias));
+    QVERIFY(!QPlatformFontDatabase::isFamilyPopulated(family));
+    QVERIFY(!QPlatformFontDatabase::isFamilyPopulated(subfamily));
+    QVERIFY(!QPlatformFontDatabase::isFamilyPopulated(unrelatedFamily));
+
+    QCOMPARE(QFontDatabase::styles(subfamily), QStringList{u"Subfamily Style"_s});
+    QVERIFY(!QPlatformFontDatabase::isFamilyPopulated(family));
+    QFont font(localizedAlias);
+    font.setStyleStrategy(QFont::NoFontMerging);
+    QCOMPARE(QFontInfo(font).family(), regularFamily);
+    QVERIFY(QRawFont::fromFont(font).isValid());
+    QVERIFY(QPlatformFontDatabase::isFamilyPopulated(family));
+    QVERIFY(!QPlatformFontDatabase::isFamilyPopulated(unrelatedFamily));
+    QCOMPARE(QFontDatabase::families(), families);
+
+    QPlatformFontDatabase::repopulateFontDatabase();
+    const int id = QFontDatabase::addApplicationFont(regularPath);
+    QVERIFY(id >= 0);
+    auto removeFont = qScopeGuard([&] { QFontDatabase::removeApplicationFont(id); });
+    QVERIFY(QFontDatabase::applicationFontFamilies(id).contains(family));
+    QVERIFY(QFontDatabase::styles(family).contains(u"Italic"_s));
+    QVERIFY(!QPlatformFontDatabase::isFamilyPopulated(unrelatedFamily));
+
+    QFile survivorFile(m_limitedFont);
+    QVERIFY(survivorFile.open(QIODevice::ReadOnly));
+    const int survivor = QFontDatabase::addApplicationFontFromData(survivorFile.readAll());
+    QVERIFY(survivor >= 0);
+    auto removeSurvivor = qScopeGuard([&] { QFontDatabase::removeApplicationFont(survivor); });
+    const QStringList survivorFamilies = QFontDatabase::applicationFontFamilies(survivor);
+    QVERIFY(!survivorFamilies.isEmpty());
+
+    QVERIFY(QFontDatabase::removeApplicationFont(id));
+    removeFont.dismiss();
+    QVERIFY(QFontDatabase::hasFamily(survivorFamilies.constFirst()));
+    QCOMPARE(QFontDatabase::applicationFontFamilies(survivor), survivorFamilies);
+    QVERIFY(!QPlatformFontDatabase::isFamilyPopulated(family));
+    QVERIFY(QFontDatabase::removeApplicationFont(survivor));
+    removeSurvivor.dismiss();
+    QCOMPARE(QFontDatabase::families(), families);
+    QVERIFY(!QPlatformFontDatabase::isFamilyPopulated(family));
+    QVERIFY(QFontDatabase::hasFamily(localizedAlias));
+}
+#endif
+
 void tst_QFontDatabase::fallbackFonts()
 {
     QTextLayout layout;
@@ -551,7 +705,87 @@ void tst_QFontDatabase::findCourier()
     QCOMPARE(info.family(), u"Courier New"_s);
     QCOMPARE(info.pointSize(), 64);
 }
+
+#if QT_CONFIG(directwrite3)
+void tst_QFontDatabase::directWriteDeferredFamilyNames()
+{
+    auto *platform = QGuiApplicationPrivate::platformIntegration()->fontDatabase();
+    if (!dynamic_cast<QWindowsDirectWriteFontDatabase *>(platform))
+        QSKIP("Requires the DirectWrite font database");
+
+    const QString knownFamily = u"Arial"_s;
+    const QString bitmapFamily = u"Courier"_s;
+    const QStringList families = QFontDatabase::families();
+    if (!families.contains(bitmapFamily) || !families.contains(knownFamily))
+        QSKIP("Requires Arial and the legacy Courier bitmap font");
+
+    auto *db = QFontDatabasePrivate::instance();
+    for (bool enumerate : {false, true}) {
+        QPlatformFontDatabase::repopulateFontDatabase();
+        QVERIFY(QFontDatabase::hasFamily(knownFamily));
+        QVERIFY(!QFontDatabase::styles(knownFamily).isEmpty());
+        QCOMPARE(QFontInfo(QFont(knownFamily, 12)).family(), knownFamily);
+        // Looking up and matching a normal family must not enumerate the GDI
+        // bitmap families. This also verifies that invalidation resets the pass.
+        QVERIFY(!db->family(bitmapFamily, QFontDatabasePrivate::RequestFamily));
+
+        if (enumerate)
+            QVERIFY(QFontDatabase::families().contains(bitmapFamily));
+        else
+            QVERIFY(!QFontDatabase::styles(bitmapFamily).isEmpty());
+        QVERIFY(QFontDatabase::hasFamily(bitmapFamily));
+    }
+
+    const int limitedId = QFontDatabase::addApplicationFont(m_limitedFont);
+    QVERIFY(limitedId >= 0);
+    const int fallbackId = QFontDatabase::addApplicationFont(m_fallbackFont);
+    const auto cleanup = qScopeGuard([&] {
+        QFontDatabase::removeApplicationFont(limitedId);
+        if (fallbackId >= 0)
+            QFontDatabase::removeApplicationFont(fallbackId);
+    });
+    QVERIFY(fallbackId >= 0);
+    QPlatformFontDatabase::repopulateFontDatabase();
+    QFont font(QStringList{u"QtTestLimitedFont"_s, u"QtTestFallbackFont"_s}, 12);
+    auto *engine = QFontPrivate::get(font)->engineForScript(QChar::Script_Common);
+    QCOMPARE(engine->type(), QFontEngine::Multi);
+    auto *multi = static_cast<QFontEngineMulti *>(engine);
+    QCOMPARE(multi->engine(0)->glyphIndex(','), 0u);
+    const auto glyph = multi->glyphIndex(',');
+    QVERIFY(glyph);
+    const auto index = QFontEngineMulti::highByte(glyph);
+    QVERIFY(index > 0);
+    QCOMPARE(multi->engine(index)->fontDef.family(), u"QtTestFallbackFont"_s);
+    QVERIFY(!db->family(bitmapFamily, QFontDatabasePrivate::RequestFamily));
+
+    // An unassigned character exhausts the preferred list and activates the
+    // full fallback pass. Existing glyph indices must remain valid.
+    QCOMPARE(multi->glyphIndex(0x0378), 0u);
+    QVERIFY(db->family(bitmapFamily, QFontDatabasePrivate::RequestFamily));
+    QCOMPARE(multi->glyphIndex(','), glyph);
+}
 #endif
+#endif
+
+void tst_QFontDatabase::fallbackCandidateDoesNotSubstitute()
+{
+    const int id = QFontDatabase::addApplicationFont(m_fallbackFont);
+    if (id < 0)
+        QSKIP("Application fonts are not supported");
+    const auto cleanup = qScopeGuard([id] { QFontDatabase::removeApplicationFont(id); });
+
+    QFontDef request;
+    request.pixelSize = 12;
+    request.styleStrategy = QFont::NoFontMerging;
+    request.families = {u"Nonexistent Qt fallback test font"_s};
+    using DB = QFontDatabasePrivate;
+    QVERIFY(!DB::findFont(request, DB::Script_Common, DB::FallbackCandidate));
+
+    request.families = QFontDatabase::applicationFontFamilies(id);
+    const auto *engine = DB::findFont(request, DB::Script_Common, DB::FallbackCandidate);
+    QVERIFY(engine);
+    QCOMPARE(engine->fontDef.family(), request.families.first());
+}
 
 void tst_QFontDatabase::variableFont_data()
 {

@@ -1454,7 +1454,7 @@ void QRhiD3D12::setGraphicsPipeline(QRhiCommandBuffer *cb, QRhiGraphicsPipeline 
         if (psD->viewInstanceMask)
             cbD->cmdList->SetViewInstanceMask(psD->viewInstanceMask);
 
-        if (cbD->hasCustomScissorSet && !psD->m_flags.testFlag(QRhiGraphicsPipeline::UsesScissor))
+        if (cbD->currentScissor && !psD->m_flags.testFlag(QRhiGraphicsPipeline::UsesScissor))
             setDefaultScissor(cbD);
 
         if (psD->m_stencilTest) {
@@ -2005,10 +2005,11 @@ void QRhiD3D12::setVertexInput(QRhiCommandBuffer *cb,
 
 void QRhiD3D12::setDefaultScissor(QD3D12CommandBuffer *cbD)
 {
-    cbD->hasCustomScissorSet = false;
+    cbD->currentScissor.reset();
+    cbD->defaultScissorValid = true;
 
-    const QSize outputSize = cbD->currentTarget->pixelSize();
-    std::array<float, 4> vp = cbD->currentViewport.viewport();
+    const QSize outputSize = cbD->passPixelSize;
+    std::array<float, 4> vp = cbD->currentViewport.value_or(QRhiViewport()).viewport();
     float x = 0, y = 0, w = 0, h = 0;
 
     if (qFuzzyIsNull(vp[2]) && qFuzzyIsNull(vp[3])) {
@@ -2035,7 +2036,17 @@ void QRhiD3D12::setViewport(QRhiCommandBuffer *cb, const QRhiViewport &viewport)
     QD3D12CommandBuffer *cbD = QRHI_RES(QD3D12CommandBuffer, cb);
     Q_ASSERT(cbD->recordingPass == QD3D12CommandBuffer::RenderPass);
     Q_ASSERT(cbD->currentTarget);
-    const QSize outputSize = cbD->currentTarget->pixelSize();
+    // A pipeline switch may require an implicit scissor for the same viewport.
+    if (cbD->currentViewport == viewport) {
+        if (!cbD->defaultScissorValid && cbD->currentGraphicsPipeline
+            && !cbD->currentGraphicsPipeline->flags().testFlag(QRhiGraphicsPipeline::UsesScissor))
+        {
+            setDefaultScissor(cbD);
+        }
+        return;
+    }
+
+    const QSize outputSize = cbD->passPixelSize;
 
     // D3D expects top-left, QRhiViewport is bottom-left
     float x, y, w, h;
@@ -2052,6 +2063,7 @@ void QRhiD3D12::setViewport(QRhiCommandBuffer *cb, const QRhiViewport &viewport)
     cbD->cmdList->RSSetViewports(1, &v);
 
     cbD->currentViewport = viewport;
+    cbD->defaultScissorValid = false;
     if (cbD->currentGraphicsPipeline
         && !cbD->currentGraphicsPipeline->flags().testFlag(QRhiGraphicsPipeline::UsesScissor))
     {
@@ -2064,7 +2076,10 @@ void QRhiD3D12::setScissor(QRhiCommandBuffer *cb, const QRhiScissor &scissor)
     QD3D12CommandBuffer *cbD = QRHI_RES(QD3D12CommandBuffer, cb);
     Q_ASSERT(cbD->recordingPass == QD3D12CommandBuffer::RenderPass);
     Q_ASSERT(cbD->currentTarget);
-    const QSize outputSize = cbD->currentTarget->pixelSize();
+    if (cbD->currentScissor == scissor)
+        return;
+
+    const QSize outputSize = cbD->passPixelSize;
 
     // D3D expects top-left, QRhiScissor is bottom-left
     int x, y, w, h;
@@ -2079,7 +2094,8 @@ void QRhiD3D12::setScissor(QRhiCommandBuffer *cb, const QRhiScissor &scissor)
     r.bottom = y + h;
     cbD->cmdList->RSSetScissorRects(1, &r);
 
-    cbD->hasCustomScissorSet = true;
+    cbD->currentScissor = scissor;
+    cbD->defaultScissorValid = false;
 }
 
 void QRhiD3D12::setBlendConstants(QRhiCommandBuffer *cb, const QColor &c)
@@ -2776,6 +2792,7 @@ void QRhiD3D12::beginPass(QRhiCommandBuffer *cb,
 
     cbD->recordingPass = QD3D12CommandBuffer::RenderPass;
     cbD->currentTarget = rt;
+    cbD->passPixelSize = rt->pixelSize();
 
     bool hasShadingRateMapSet = false;
 #ifdef QRHI_D3D12_CL5_AVAILABLE

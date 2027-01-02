@@ -287,6 +287,7 @@ if(MSVC)
         "_CRT_SECURE_NO_WARNINGS"
         "_CRT_NONSTDC_NO_WARNINGS"
         "$<$<STREQUAL:$<TARGET_PROPERTY:TYPE>,SHARED_LIBRARY>:_WINDLL>"
+        "_ENABLE_EXTENDED_ALIGNED_STORAGE"
     )
 endif()
 
@@ -338,15 +339,18 @@ if (MSVC AND NOT CLANG)
     target_compile_options(PlatformCommonInternal INTERFACE
         -Zc:wchar_t
         -bigobj
+        -guard:cf-
+        -guard:ehcont-
     )
 
     target_compile_options(PlatformCommonInternal INTERFACE
-        $<$<NOT:$<CONFIG:Debug>>:-guard:cf -Gw>
+        $<$<NOT:$<CONFIG:Debug>>:-Gw -Gy -jumptablerdata -Qfast_transcendentals -QIntel-jcc-erratum -Qpar>
     )
 
     qt_internal_platform_link_options(PlatformCommonInternal INTERFACE
-        -DYNAMICBASE -NXCOMPAT -LARGEADDRESSAWARE
-        $<$<NOT:$<CONFIG:Debug>>:-OPT:REF -OPT:ICF -GUARD:CF>
+        -DYNAMICBASE -FIXED:NO -NXCOMPAT -HIGHENTROPYVA -LARGEADDRESSAWARE
+        -CETCOMPAT:NO -GUARD:NO
+        $<$<NOT:$<CONFIG:Debug>>:-OPT:REF -OPT:ICF>
     )
 endif()
 
@@ -396,7 +400,7 @@ endif()
 
 # Hardening options
 
-qt_internal_apply_intel_cet_harderning(PlatformCommonInternal)
+#[[qt_internal_apply_intel_cet_harderning(PlatformCommonInternal)
 
 if(QT_FEATURE_glibc_fortify_source)
     set(is_optimized_build "$<OR:$<NOT:$<CONFIG:Debug>>,$<BOOL:${QT_FEATURE_optimize_debug}>>")
@@ -453,7 +457,7 @@ endif()
 
 if(QT_FEATURE_relro_now_linker)
     qt_internal_platform_link_options(PlatformCommonInternal INTERFACE "-Wl,-z,relro,-z,now")
-endif()
+endif()]]
 
 
 if(QT_FEATURE_force_asserts)
@@ -568,6 +572,7 @@ if(QT_FEATURE_enable_new_dtags)
     qt_internal_platform_link_options(PlatformCommonInternal INTERFACE "-Wl,--enable-new-dtags")
 endif()
 
+#[=[
 function(qt_internal_apply_coverage_flags)
     if(QT_FEATURE_coverage_gcov)
         target_compile_options(PlatformCommonInternal INTERFACE
@@ -581,6 +586,7 @@ function(qt_internal_apply_coverage_flags)
     endif()
 endfunction()
 qt_internal_apply_coverage_flags()
+]=]
 
 function(qt_get_implicit_sse2_genex_condition out_var)
     set(is_shared_lib "$<STREQUAL:$<TARGET_PROPERTY:TYPE>,SHARED_LIBRARY>")

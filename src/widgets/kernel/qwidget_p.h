@@ -895,16 +895,14 @@ inline bool QWidgetPrivate::pointInsideRectAndMask(const QPointF &p) const
 {
     Q_Q(const QWidget);
 
-    // Use QRectF::contains so that (0, -0.1) isn't in, with p.toPoint() it would be in.
-    // The -1 on right and bottom matches QRect semantics:
-    // (160,160) isn't contained in QRect(0, 0, 160, 160)
-    QRect r = q->rect();
-    r.setRight(qMax(-1, r.right() - 1));
-    r.setBottom(qMax(-1, r.bottom() - 1));
-
-    return r.toRectF().contains(p)
-            && (!extra || !extra->hasMask || q->testAttribute(Qt::WA_MouseNoMask)
-                || extra->mask.contains(p.toPoint() /* incorrect for the -0.1 case */));
+    // Test the inclusive pixel bounds directly. A QRectF spanning the
+    // first and last pixel centers has zero extent for a one-pixel widget.
+    const QRect &r = q->geometry();
+    if (r.isEmpty() || p.x() < 0 || p.y() < 0
+            || p.x() > r.width() - 1 || p.y() > r.height() - 1)
+        return false;
+    return !extra || !extra->hasMask || q->testAttribute(Qt::WA_MouseNoMask)
+            || extra->mask.contains(p.toPoint());
 }
 
 inline QWidgetRepaintManager *QWidgetPrivate::maybeRepaintManager() const

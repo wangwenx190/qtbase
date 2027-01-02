@@ -172,12 +172,20 @@
     \value AA_UseDesktopOpenGL Forces the usage of desktop OpenGL (for example,
            \e opengl32.dll or \e libGL.so) on platforms that use dynamic loading
            of the OpenGL implementation. This attribute must be set before
-           QGuiApplication is constructed.
+           QGuiApplication is constructed. On Windows, macOS, and Linux
+           with XCB or Wayland, setting both this attribute and AA_UseOpenGLES
+           prevents OpenGL context creation.
            This value was added in Qt 5.3.
 
     \value AA_UseOpenGLES Forces the usage of OpenGL ES 2.0 or higher on
            platforms that use dynamic loading of the OpenGL implementation.
            This attribute must be set before QGuiApplication is constructed.
+           On Windows, macOS, and Linux with XCB or Wayland, setting it
+           together with AA_UseDesktopOpenGL is a configuration error.
+           On macOS, when Qt is built with ANGLE's EGL library, this attribute
+           selects \l{ANGLE on macOS}{ANGLE with its Metal backend}.
+           On Linux with XCB or Wayland, it requests
+           \l{ANGLE on Linux}{ANGLE with its Vulkan backend}.
            This value was added in Qt 5.3.
 
     \value AA_UseSoftwareOpenGL Forces the usage of a software based OpenGL

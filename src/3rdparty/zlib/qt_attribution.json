@@ -2,14 +2,14 @@
     "Id": "zlib",
     "Name": "Data Compression Library (zlib)",
     "QDocModule": "qtcore",
-    "QtUsage": "Optionally used in Qt Core and development tools. Configure with -system-zlib to avoid.",
+    "QtUsage": "Used in Qt Core and development tools.",
     "SecurityCritical": true,
 
     "Description": "zlib is a general purpose data compression library.",
     "Homepage": "https://zlib.net/",
-    "Version": "1.4",
-    "DownloadLocation": "https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz",
-    "PURL": "pkg:github/madler/zlib@v$<VERSION>",
+    "Version": "1.4.0.1",
+    "DownloadLocation": "https://github.com/madler/zlib/tree/3a4e51569cbdf19726935cd308e69d395d051935",
+    "PURL": "pkg:github/madler/zlib@3a4e51569cbdf19726935cd308e69d395d051935",
     "CPE": "cpe:2.3:a:zlib:zlib:$<VERSION>:*:*:*:*:*:*:*",
 
     "License": "zlib License",

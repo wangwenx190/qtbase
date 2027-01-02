@@ -73,6 +73,7 @@
 
 #include "qwindowcontainer_p.h"
 
+#include <optional>
 #include <sstream>
 
 QT_BEGIN_NAMESPACE
@@ -12605,14 +12606,14 @@ static inline QGraphicsProxyWidget *graphicsProxyWidget(const QWidget *w)
 #endif // QT_CONFIG(graphicsview)
 
 struct MapToGlobalTransformResult {
-    QTransform transform;
-    QWindow *window;
+    QPointF offset;
+    std::optional<QTransform> transform;
+    QWindow *window = nullptr;
 };
 
 static MapToGlobalTransformResult mapToGlobalTransform(const QWidget *w)
 {
     MapToGlobalTransformResult result;
-    result.window = nullptr;
     for ( ; w ; w = w->parentWidget()) {
 #if QT_CONFIG(graphicsview)
         if (QGraphicsProxyWidget *qgpw = graphicsProxyWidget(w)) {
@@ -12620,7 +12621,9 @@ static MapToGlobalTransformResult mapToGlobalTransform(const QWidget *w)
                 const QList <QGraphicsView *> views = scene->views();
                 if (!views.isEmpty()) {
                     auto *viewP = static_cast<QGraphicsViewPrivate *>(qt_widget_private(views.constFirst()));
-                    result.transform *= viewP->mapToViewTransform(qgpw);
+                    if (!result.transform)
+                        result.transform = QTransform::fromTranslate(result.offset.x(), result.offset.y());
+                    *result.transform *= viewP->mapToViewTransform(qgpw);
                     w = views.first()->viewport();
                 }
             }
@@ -12633,7 +12636,14 @@ static MapToGlobalTransformResult mapToGlobalTransform(const QWidget *w)
         }
 
         const auto &geometry = w->geometry();
-        result.transform *= QTransform::fromTranslate(geometry.x(), geometry.y());
+        // Widget geometries are integer translations up to the first
+        // proxy. Keep the original matrix order beyond that point.
+#if QT_CONFIG(graphicsview)
+        if (result.transform)
+            *result.transform *= QTransform::fromTranslate(geometry.x(), geometry.y());
+        else
+#endif
+            result.offset += geometry.topLeft();
         if (w->isWindow())
             break;
     }
@@ -12653,7 +12663,7 @@ static MapToGlobalTransformResult mapToGlobalTransform(const QWidget *w)
 QPointF QWidget::mapToGlobal(const QPointF &pos) const
 {
     const MapToGlobalTransformResult t = mapToGlobalTransform(this);
-    const QPointF g = t.transform.map(pos);
+    const QPointF g = t.transform ? t.transform->map(pos) : pos + t.offset;
     return t.window ? t.window->mapToGlobal(g) : g;
 }
 
@@ -12678,7 +12688,7 @@ QPointF QWidget::mapFromGlobal(const QPointF &pos) const
 {
    const MapToGlobalTransformResult t = mapToGlobalTransform(this);
    const QPointF windowLocal = t.window ? t.window->mapFromGlobal(pos) : pos;
-   return t.transform.inverted().map(windowLocal);
+   return t.transform ? t.transform->inverted().map(windowLocal) : windowLocal - t.offset;
 }
 
 /*!

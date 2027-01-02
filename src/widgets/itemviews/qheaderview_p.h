@@ -381,6 +381,24 @@ public:
 
     int headerSectionSize(int visual) const;
     int headerSectionPosition(int visual) const;
+    // Painting and visualRect need both quantities for the same section.
+    // Resolve pending changes and the logical-to-visual mapping just once.
+    std::pair<int, int> sectionGeometry(int logical) const
+    {
+        executePostedLayout();
+        executePostedResize();
+        if (logical < 0 || logical >= sectionCount())
+            return { -1, 0 };
+        const int visual = visualIndex(logical);
+        const int size = isVisualIndexHidden(visual) ? 0 : headerSectionSize(visual);
+        int pos = headerSectionPosition(visual);
+        if (pos >= 0) {
+            pos -= headerOffset;
+            if (reverse())
+                pos = viewport->width() - (pos + size);
+        }
+        return { pos, size };
+    }
     int headerVisualIndexAt(int position) const;
 
     // resize mode

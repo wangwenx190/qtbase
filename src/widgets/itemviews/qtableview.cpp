@@ -1620,9 +1620,9 @@ void QTableView::paintEvent(QPaintEvent *event)
             int row = verticalHeader->logicalIndex(visualRowIndex);
             if (verticalHeader->isSectionHidden(row))
                 continue;
-            int rowY = rowViewportPosition(row);
+            auto [rowY, rowh] = verticalHeader->d_func()->sectionGeometry(row);
             rowY += offset.y();
-            int rowh = rowHeight(row) - gridSize;
+            rowh -= gridSize;
 
             // Paint each column item
             for (int visualColumnIndex = left; visualColumnIndex <= right; ++visualColumnIndex) {
@@ -1636,9 +1636,9 @@ void QTableView::paintEvent(QPaintEvent *event)
                 int col = horizontalHeader->logicalIndex(visualColumnIndex);
                 if (horizontalHeader->isSectionHidden(col))
                     continue;
-                int colp = columnViewportPosition(col);
+                auto [colp, colw] = horizontalHeader->d_func()->sectionGeometry(col);
                 colp += offset.x();
-                int colw = columnWidth(col) - gridSize;
+                colw -= gridSize;
 
                 const QModelIndex index = d->model->index(row, col, d->root);
                 if (index.isValid()) {
@@ -2901,10 +2901,8 @@ QRect QTableView::visualRect(const QModelIndex &index) const
         return d->visualSpanRect(span);
     }
 
-    int rowp = rowViewportPosition(index.row());
-    int rowh = rowHeight(index.row());
-    int colp = columnViewportPosition(index.column());
-    int colw = columnWidth(index.column());
+    const auto [rowp, rowh] = d->verticalHeader->d_func()->sectionGeometry(index.row());
+    const auto [colp, colw] = d->horizontalHeader->d_func()->sectionGeometry(index.column());
 
     const int i = showGrid() ? 1 : 0;
     return QRect(colp, rowp, colw - i, rowh - i);

@@ -5,38 +5,65 @@
 // Qt-Security score:significant reason:default
 
 #include "rcc.h"
+#include "../../corelib/io/qresourceformat_p.h"
 
+#include <qbuffer.h>
 #include <qbytearray.h>
 #include <qcryptographichash.h>
 #include <qdatetime.h>
 #include <qdebug.h>
 #include <qdir.h>
 #include <qdirlisting.h>
+#include <qendian.h>
 #include <qfile.h>
 #include <qiodevice.h>
 #include <qlocale.h>
 #include <qstack.h>
+#include <qtemporaryfile.h>
 #include <qxmlstream.h>
 
 #include <algorithm>
-
-#if QT_CONFIG(zstd)
-#  include <zstd.h>
-#endif
 
 // Note: A copy of this file is used in Qt Widgets Designer (qttools/src/designer/src/lib/shared/rcc.cpp)
 
 QT_BEGIN_NAMESPACE
 
 using namespace Qt::StringLiterals;
+namespace RccV4 = QtPrivate::RccV4;
 
 enum {
     CONSTANT_USENAMESPACE = 1,
     CONSTANT_COMPRESSLEVEL_DEFAULT = -1,
-    CONSTANT_ZSTDCOMPRESSLEVEL_CHECK = 1,   // Zstd level to check if compressing is a good idea
-    CONSTANT_ZSTDCOMPRESSLEVEL_STORE = 14,  // Zstd level to actually store the data
+    CONSTANT_ZSTD_LEVEL_DEFAULT = 3,
     CONSTANT_COMPRESSTHRESHOLD_DEFAULT = 70
 };
+
+#ifndef QT_NO_COMPRESS
+Q_CORE_EXPORT QByteArray qCompressZlib(const uchar* data, qsizetype nbytes, int compressionLevel);
+Q_CORE_EXPORT QByteArray qUncompressZlib(const uchar* data, qsizetype nbytes);
+Q_CORE_EXPORT QByteArray qCompressZstd(const uchar* data, qsizetype nbytes, int compressionLevel);
+Q_CORE_EXPORT QByteArray qUncompressZstd(const uchar* data, qsizetype nbytes);
+Q_CORE_EXPORT QByteArray qCompressLzma(const uchar* data, qsizetype nbytes, int compressionLevel);
+Q_CORE_EXPORT QByteArray qUncompressLzma(const uchar* data, qsizetype nbytes);
+
+template <bool CompactLzma>
+static QByteArray compressLzmaWithSize(const uchar *data, qsizetype size, int level)
+{
+    QBuffer source;
+    source.setData(QByteArray::fromRawData(reinterpret_cast<const char *>(data), size));
+    source.open(QIODevice::ReadOnly);
+
+    QBuffer compressed;
+    compressed.open(QIODevice::WriteOnly);
+    char header[QtPrivate::RccV3DecodedSizeField];
+    qToBigEndian(quint64(size), header);
+    if (compressed.write(header, sizeof(header)) != sizeof(header)
+        || !(CompactLzma ? QtPrivate::qCompressRccLzma(source, compressed, level)
+                         : qCompressStream(source, compressed, QCompressionAlgorithm::Lzma2, level)))
+        return {};
+    return std::move(compressed.buffer());
+}
+#endif // QT_NO_COMPRESS
 
 void RCCResourceLibrary::write(const char *str, int len)
 {
@@ -75,7 +102,10 @@ public:
         NoFlags = 0x00,
         Compressed = 0x01,
         Directory = 0x02,
-        CompressedZstd = 0x04
+        CompressedZstd = 0x04,
+        CompressedLzma = 0x08,
+        CompressedLzma2 = QtPrivate::RccLzma2Flag,
+        CompressedLzmaCompact = QtPrivate::RccCompactLzmaFlag
     };
 
 
@@ -83,7 +113,7 @@ public:
     RCCFileInfo(const QString &name, const QFileInfo &fileInfo, QLocale::Language language,
                 QLocale::Territory territory, uint flags,
                 RCCResourceLibrary::CompressionAlgorithm compressAlgo, int compressLevel,
-                int compressThreshold, bool noZstd, bool isEmpty);
+                int compressThreshold, bool isEmpty);
 
     ~RCCFileInfo();
     RCCFileInfo(const RCCFileInfo &) = delete;
@@ -126,12 +156,14 @@ public:
     RCCFileInfo *m_parent = nullptr;
     QMultiHash<QString, RCCFileInfo *> m_children;
 
-    RCCResourceLibrary::CompressionAlgorithm m_compressAlgo = RCCResourceLibrary::CompressionAlgorithm::Best;
+    RCCResourceLibrary::CompressionAlgorithm m_compressAlgo = RCCResourceLibrary::CompressionAlgorithm::Zstd;
     int m_compressLevel = CONSTANT_COMPRESSLEVEL_DEFAULT;
     int m_compressThreshold = CONSTANT_COMPRESSTHRESHOLD_DEFAULT;
-    bool m_noZstd = false;
     bool m_isEmpty = false;
 
+    QList<RCCFileInfo *> m_sortedChildren;
+    uint m_nameHash = 0;
+    uint m_indexOffset = 0;
     qint64 m_nameOffset = 0;
     qint64 m_dataOffset = 0;
     qint64 m_childOffset = 0;
@@ -145,7 +177,7 @@ static size_t qHash(const RCCFileInfo::DeduplicationKey &key, size_t seed) noexc
 RCCFileInfo::RCCFileInfo(const QString &name, const QFileInfo &fileInfo, QLocale::Language language,
                          QLocale::Territory territory, uint flags,
                          RCCResourceLibrary::CompressionAlgorithm compressAlgo, int compressLevel,
-                         int compressThreshold, bool noZstd, bool isEmpty)
+                         int compressThreshold, bool isEmpty)
     : m_flags(flags),
       m_language(language),
       m_territory(territory),
@@ -154,7 +186,6 @@ RCCFileInfo::RCCFileInfo(const QString &name, const QFileInfo &fileInfo, QLocale
       m_compressAlgo(compressAlgo),
       m_compressLevel(compressLevel),
       m_compressThreshold(compressThreshold),
-      m_noZstd(noZstd),
       m_isEmpty(isEmpty)
 {
 }
@@ -208,6 +239,8 @@ void RCCFileInfo::writeDataInfo(RCCResourceLibrary &lib)
 
         // first child offset
         lib.writeNumber4(m_childOffset);
+        if (lib.formatVersion() == RccV4::Version)
+            lib.writeNumber4(m_indexOffset);
     } else {
         // name offset
         lib.writeNumber4(m_nameOffset);
@@ -220,7 +253,10 @@ void RCCFileInfo::writeDataInfo(RCCResourceLibrary &lib)
         lib.writeNumber2(m_language);
 
         //data offset
-        lib.writeNumber4(m_dataOffset);
+        if (lib.formatVersion() == RccV4::Version)
+            lib.writeNumber8(m_dataOffset);
+        else
+            lib.writeNumber4(m_dataOffset);
     }
     if (text || pass1)
         lib.writeChar('\n');
@@ -262,16 +298,17 @@ qint64 RCCFileInfo::writeDataBlob(RCCResourceLibrary &lib,
 
     // determine compession algorithm & level early as used in de-duplication keys
     // this avoid corruption for the two pass variants (QTBUG-137546)
-#if QT_CONFIG(zstd)
-    if (m_compressAlgo == RCCResourceLibrary::CompressionAlgorithm::Best && !m_noZstd) {
-        m_compressAlgo = RCCResourceLibrary::CompressionAlgorithm::Zstd;
-        m_compressLevel = 19;   // not ZSTD_maxCLevel(), as 20+ are experimental
-    }
-#endif
 #ifndef QT_NO_COMPRESS
+    using Compression = RCCResourceLibrary::CompressionAlgorithm;
     if (m_compressAlgo == RCCResourceLibrary::CompressionAlgorithm::Best) {
-        m_compressAlgo = RCCResourceLibrary::CompressionAlgorithm::Zlib;
+        m_compressAlgo = lib.m_formatVersion >= 3 ? Compression::Lzma2 : Compression::Lzma;
         m_compressLevel = 9;
+    } else if (m_compressAlgo == Compression::Zstd && m_compressLevel == CONSTANT_COMPRESSLEVEL_DEFAULT) {
+        m_compressLevel = CONSTANT_ZSTD_LEVEL_DEFAULT;
+    }
+    if (m_compressAlgo == Compression::Lzma2 && lib.m_formatVersion < 3) {
+        *errorMessage = u"LZMA2 requires RCC format version 3 or later"_s;
+        return 0;
     }
 #endif
 
@@ -310,68 +347,59 @@ qint64 RCCFileInfo::writeDataBlob(RCCResourceLibrary &lib,
     }
 
     // Check if compression is useful for this file
-    if (data.size() != 0) {
-#if QT_CONFIG(zstd)
-        if (m_compressAlgo == RCCResourceLibrary::CompressionAlgorithm::Zstd && !m_noZstd) {
-            qsizetype size = data.size();
-            size = ZSTD_COMPRESSBOUND(size);
-
-            int compressLevel = m_compressLevel;
-            if (compressLevel < 0)
-                compressLevel = CONSTANT_ZSTDCOMPRESSLEVEL_CHECK;
-
-            QByteArray compressed(size, Qt::Uninitialized);
-            char *dst = const_cast<char *>(compressed.constData());
-            size_t n = ZSTD_compress(dst, size,
-                                     data.constData(), data.size(),
-                                     compressLevel);
-            if (n * 100.0 < data.size() * 1.0 * (100 - m_compressThreshold) ) {
-                // compressing is worth it
-                if (m_compressLevel < 0) {
-                    // heuristic compression, so recompress
-                    n = ZSTD_compress(dst, size,
-                                      data.constData(), data.size(),
-                                      CONSTANT_ZSTDCOMPRESSLEVEL_STORE);
-                }
-                if (ZSTD_isError(n)) {
-                    QString msg = "%1: error: compression with zstd failed: %2\n"_L1
-                            .arg(m_name, ZSTD_getErrorName(n));
-                    lib.m_errorDevice->write(msg.toUtf8());
-                } else if (lib.verbose()) {
-                    QString msg = QString::fromLatin1("%1: note: compressed using zstd (%2 -> %3)\n")
-                            .arg(m_name).arg(data.size()).arg(n);
-                    lib.m_errorDevice->write(msg.toUtf8());
-                }
-
-                lib.m_overallFlags |= CompressedZstd;
-                m_flags |= CompressedZstd;
-                data = std::move(compressed);
-                data.truncate(n);
-            } else if (lib.verbose()) {
-                QString msg = QString::fromLatin1("%1: note: not compressed\n").arg(m_name);
-                lib.m_errorDevice->write(msg.toUtf8());
-            }
-        }
-#endif
+    if (data.size() != 0 && m_compressAlgo != RCCResourceLibrary::CompressionAlgorithm::None) {
 #ifndef QT_NO_COMPRESS
-        if (m_compressAlgo == RCCResourceLibrary::CompressionAlgorithm::Zlib) {
-            QByteArray compressed =
-                    qCompress(reinterpret_cast<uchar *>(data.data()), data.size(), m_compressLevel);
-
-            int compressRatio = int(100.0 * (data.size() - compressed.size()) / data.size());
-            if (compressRatio >= m_compressThreshold) {
-                if (lib.verbose()) {
-                    QString msg = QString::fromLatin1("%1: note: compressed using zlib (%2 -> %3)\n")
-                            .arg(m_name).arg(data.size()).arg(compressed.size());
-                    lib.m_errorDevice->write(msg.toUtf8());
-                }
-                data = std::move(compressed);
-                lib.m_overallFlags |= Compressed;
-                m_flags |= Compressed;
-            } else if (lib.verbose()) {
-                QString msg = QString::fromLatin1("%1: note: not compressed\n").arg(m_name);
+        using qCompressPFN = QByteArray(*)(const uchar*, qsizetype, int);
+        qCompressPFN qCompressPtr = nullptr;
+        QString algoName{};
+        int compressedFlag = 0;
+        switch (m_compressAlgo) {
+            case RCCResourceLibrary::CompressionAlgorithm::Zlib: {
+                qCompressPtr = qCompressZlib;
+                algoName = u"zlib"_s;
+                compressedFlag = Compressed;
+                break;
+            }
+            case RCCResourceLibrary::CompressionAlgorithm::Zstd: {
+                qCompressPtr = qCompressZstd;
+                algoName = u"zstd"_s;
+                compressedFlag = CompressedZstd;
+                break;
+            }
+            case RCCResourceLibrary::CompressionAlgorithm::Lzma: {
+                const bool compact = lib.m_formatVersion >= 3;
+                qCompressPtr = compact ? compressLzmaWithSize<true> : qCompressLzma;
+                algoName = u"lzma"_s;
+                compressedFlag = compact ? CompressedLzmaCompact : CompressedLzma;
+                break;
+            }
+            case RCCResourceLibrary::CompressionAlgorithm::Lzma2:
+                qCompressPtr = compressLzmaWithSize<false>;
+                algoName = u"lzma2"_s;
+                compressedFlag = CompressedLzma2;
+                break;
+            case RCCResourceLibrary::CompressionAlgorithm::None:
+            case RCCResourceLibrary::CompressionAlgorithm::Best:
+                Q_UNREACHABLE();
+        }
+        Q_ASSERT(qCompressPtr);
+        Q_ASSERT(!algoName.isEmpty());
+        Q_ASSERT(compressedFlag > 0);
+        QByteArray compressed =
+                    qCompressPtr(reinterpret_cast<uchar *>(data.data()), data.size(), m_compressLevel);
+        int compressRatio = int(100.0 * (data.size() - compressed.size()) / data.size());
+        if (!compressed.isEmpty() && compressRatio >= m_compressThreshold) {
+            if (lib.verbose()) {
+                QString msg = QString::fromLatin1("%1: note: compressed using %2 (%3 -> %4)\n")
+                        .arg(m_name).arg(algoName).arg(data.size()).arg(compressed.size());
                 lib.m_errorDevice->write(msg.toUtf8());
             }
+            data = std::move(compressed);
+            lib.m_overallFlags |= compressedFlag;
+            m_flags |= compressedFlag;
+        } else if (lib.verbose()) {
+            QString msg = QString::fromLatin1("%1: note: not compressed\n").arg(m_name);
+            lib.m_errorDevice->write(msg.toUtf8());
         }
 #endif // QT_NO_COMPRESS
     }
@@ -444,7 +472,7 @@ qint64 RCCFileInfo::writeDataName(RCCResourceLibrary &lib, qint64 offset)
     offset += 2;
 
     // write the hash
-    lib.writeNumber4(qt_hash(m_name));
+    lib.writeNumber4(m_nameHash);
     if (text || pass1)
         lib.writeString("\n  ");
     else if (python)
@@ -496,7 +524,11 @@ RCCResourceLibrary::RCCResourceLibrary(quint8 formatVersion)
   : m_root(nullptr),
     m_format(C_Code),
     m_verbose(false),
-    m_compressionAlgo(CompressionAlgorithm::Best),
+#ifdef QT_NO_COMPRESS
+    m_compressionAlgo(CompressionAlgorithm::None),
+#else
+    m_compressionAlgo(CompressionAlgorithm::Zstd),
+#endif
     m_compressLevel(CONSTANT_COMPRESSLEVEL_DEFAULT),
     m_compressThreshold(CONSTANT_COMPRESSTHRESHOLD_DEFAULT),
     m_treeOffset(0),
@@ -506,10 +538,10 @@ RCCResourceLibrary::RCCResourceLibrary(quint8 formatVersion)
     m_useNameSpace(CONSTANT_USENAMESPACE),
     m_errorDevice(nullptr),
     m_outDevice(nullptr),
-    m_formatVersion(formatVersion),
-    m_noZstd(false)
+    m_formatVersion(formatVersion)
 {
-    m_out.reserve(30 * 1000 * 1000);
+    if (formatVersion != RccV4::Version)
+        m_out.reserve(30 * 1000 * 1000);
 }
 
 RCCResourceLibrary::~RCCResourceLibrary()
@@ -711,7 +743,7 @@ bool RCCResourceLibrary::interpretResourceFile(QIODevice *inputDevice,
                                                     child.isDir() ? RCCFileInfo::Directory
                                                                   : RCCFileInfo::NoFlags,
                                                     compressAlgo, compressLevel, compressThreshold,
-                                                    m_noZstd, empty));
+                                                    empty), listMode);
                         if (!arc)
                             m_failedResources.push_back(child.fileName());
                     }
@@ -726,8 +758,8 @@ bool RCCResourceLibrary::interpretResourceFile(QIODevice *inputDevice,
                                             compressAlgo,
                                             compressLevel,
                                             compressThreshold,
-                                            m_noZstd, empty)
-                                );
+                                            empty),
+                                listMode);
                     if (!arc)
                         m_failedResources.push_back(absFileName);
                 } else if (file.exists()) {
@@ -773,11 +805,13 @@ bool RCCResourceLibrary::interpretResourceFile(QIODevice *inputDevice,
     return true;
 }
 
-bool RCCResourceLibrary::addFile(const QString &alias, RCCFileInfo file)
+bool RCCResourceLibrary::addFile(const QString &alias, RCCFileInfo file, bool listMode)
 {
     Q_ASSERT(m_errorDevice);
-    if (file.m_fileInfo.size() > 0xffffffff) {
-        const QString msg = QString::fromLatin1("File too big: %1\n").arg(file.m_fileInfo.absoluteFilePath());
+    if (!listMode && m_formatVersion != RccV4::Version && !file.m_isEmpty
+        && !(file.m_flags & RCCFileInfo::Directory) && file.m_fileInfo.size() > 0xffffffff) {
+        const QString msg = u"File too big: %1 (use --binary --format-version 4)\n"_s
+                                    .arg(file.m_fileInfo.absoluteFilePath());
         m_errorDevice->write(msg.toUtf8());
         return false;
     }
@@ -872,7 +906,7 @@ bool RCCResourceLibrary::readFiles(bool listMode, QIODevice &errorDevice)
         if (!interpretResourceFile(&fileIn, fname, std::move(pwd), listMode))
             return false;
     }
-    return true;
+    return listMode || m_failedResources.isEmpty();
 }
 
 QStringList RCCResourceLibrary::dataFiles() const
@@ -932,10 +966,22 @@ RCCResourceLibrary::CompressionAlgorithm RCCResourceLibrary::parseCompressionAlg
         return CompressionAlgorithm::Zlib;
 #endif
     } else if (value == "zstd"_L1) {
-#if QT_CONFIG(zstd)
-        return CompressionAlgorithm::Zstd;
-#else
+#ifdef QT_NO_COMPRESS
         *errorMsg = "Zstandard support not compiled in"_L1;
+#else
+        return CompressionAlgorithm::Zstd;
+#endif
+    } else if (value == "lzma"_L1) {
+#ifdef QT_NO_COMPRESS
+        *errorMsg = "LZMA support not compiled in"_L1;
+#else
+        return CompressionAlgorithm::Lzma;
+#endif
+    } else if (value == "lzma2"_L1) {
+#ifdef QT_NO_COMPRESS
+        *errorMsg = "LZMA2 support not compiled in"_L1;
+#else
+        return CompressionAlgorithm::Lzma2;
 #endif
     } else if (value != "none"_L1) {
         *errorMsg = QString::fromLatin1("Unknown compression algorithm '%1'").arg(value);
@@ -958,10 +1004,13 @@ int RCCResourceLibrary::parseCompressionLevel(CompressionAlgorithm algo, const Q
                 return c;
             break;
         case CompressionAlgorithm::Zstd:
-#if QT_CONFIG(zstd)
-            if (c >= 0 && c <= ZSTD_maxCLevel())
+            if (c >= 0 && c <= 22)
                 return c;
-#endif
+            break;
+        case CompressionAlgorithm::Lzma:
+        case CompressionAlgorithm::Lzma2:
+            if (c >= 0 && c <= 9)
+                return c;
             break;
         }
     }
@@ -973,6 +1022,9 @@ int RCCResourceLibrary::parseCompressionLevel(CompressionAlgorithm algo, const Q
 bool RCCResourceLibrary::output(QIODevice &outDevice, QIODevice &tempDevice, QIODevice &errorDevice)
 {
     m_errorDevice = &errorDevice;
+
+    if (m_formatVersion == RccV4::Version)
+        return outputLargeBinary(outDevice);
 
     if (m_format == Pass2) {
         const char pattern[] = { 'Q', 'R', 'C', '_', 'D', 'A', 'T', 'A' };
@@ -1037,6 +1089,151 @@ bool RCCResourceLibrary::output(QIODevice &outDevice, QIODevice &tempDevice, QIO
         return false;
     }
     outDevice.write(m_out.constData(), m_out.size());
+    return true;
+}
+
+static bool writeAll(QIODevice &out, QByteArrayView data)
+{
+    while (!data.isEmpty()) {
+        const qint64 n = out.write(data.data(), data.size());
+        if (n <= 0)
+            return false;
+        data = data.sliced(n);
+    }
+    return true;
+}
+
+bool RCCResourceLibrary::outputLargeBinary(QIODevice &out)
+{
+    auto fail = [this](const QString &message) {
+        m_errorDevice->write((message + u'\n').toUtf8());
+        return false;
+    };
+    auto writeError = [&] {
+        return fail(u"Could not write RCC v4 output: %1"_s.arg(out.errorString()));
+    };
+    if (m_format != Binary || out.isSequential() || out.pos() != 0 || !m_root)
+        return fail(u"RCC v4 requires binary output to a seekable file"_s);
+    if (!writeAll(out, QByteArray(RccV4::HeaderSize, '\0')))
+        return writeError();
+
+    m_overallFlags = 0;
+    QByteArray copyBuffer(64 * 1024, Qt::Uninitialized);
+    QStack<RCCFileInfo *> pending;
+    pending.push(m_root);
+    while (!pending.isEmpty()) {
+        RCCFileInfo *directory = pending.pop();
+        for (RCCFileInfo *file : std::as_const(directory->m_children)) {
+            if (file->m_flags & RCCFileInfo::Directory) {
+                pending.push(file);
+                continue;
+            }
+
+            const QString path = file->m_fileInfo.absoluteFilePath();
+            QFile source(path);
+            if (!file->m_isEmpty && !source.open(QIODevice::ReadOnly))
+                return fail(u"Unable to open %1: %2"_s.arg(path, source.errorString()));
+            const qint64 originalSize = file->m_isEmpty ? 0 : source.size();
+            QIODevice *payload = &source;
+            qint64 storedSize = originalSize;
+            auto algorithm = file->m_compressAlgo;
+            const bool best = algorithm == CompressionAlgorithm::Best;
+            if (best)
+                algorithm = CompressionAlgorithm::Lzma2;
+            if (algorithm == CompressionAlgorithm::Zlib)
+                return fail(u"%1: RCC v4 supports zstd, lzma, lzma2 or no compression"_s.arg(path));
+            file->m_flags = RCCFileInfo::NoFlags;
+#if !defined(QT_NO_COMPRESS) && QT_CONFIG(temporaryfile)
+            QTemporaryFile compressed;
+            if (originalSize > 0 && algorithm != CompressionAlgorithm::None) {
+                if (!compressed.open())
+                    return fail(u"Could not open temporary file for %1: %2"_s
+                                        .arg(path, compressed.errorString()));
+                const bool lzma = algorithm == CompressionAlgorithm::Lzma;
+                const bool lzma2 = algorithm == CompressionAlgorithm::Lzma2;
+                const auto codec = lzma2 ? QCompressionAlgorithm::Lzma2 : QCompressionAlgorithm::Zstd;
+                int level = file->m_compressLevel;
+                if (best)
+                    level = 9;
+                else if (!lzma && !lzma2 && level == CONSTANT_COMPRESSLEVEL_DEFAULT)
+                    level = CONSTANT_ZSTD_LEVEL_DEFAULT;
+                QString error;
+                const bool ok = lzma
+                        ? QtPrivate::qCompressRccLzma(source, compressed, level, &error)
+                        : qCompressStream(source, compressed, codec, level, &error);
+                if (!ok)
+                    return fail(u"Could not compress %1: %2"_s.arg(path, error));
+                if (source.pos() != originalSize || source.size() != originalSize)
+                    return fail(u"Input size changed while reading %1"_s.arg(path));
+
+                const qint64 compressedSize = compressed.pos();
+                const double saving = 100.0 * double(originalSize - compressedSize)
+                        / double(originalSize);
+                if (saving >= file->m_compressThreshold) {
+                    if (!compressed.seek(0))
+                        return fail(u"Could not rewind compressed data for %1"_s.arg(path));
+                    payload = &compressed;
+                    storedSize = compressedSize;
+                    file->m_flags = lzma2 ? RCCFileInfo::CompressedLzma2
+                            : lzma ? RCCFileInfo::CompressedLzmaCompact : RCCFileInfo::CompressedZstd;
+                } else if (!source.seek(0)) {
+                    return fail(u"Could not rewind input %1"_s.arg(path));
+                }
+            }
+#else
+            if (originalSize > 0 && algorithm != CompressionAlgorithm::None)
+                return fail(u"RCC v4 compression is not available in this build"_s);
+#endif
+            m_overallFlags |= file->m_flags;
+            if (m_verbose) {
+                m_errorDevice->write(u"%1: %2 bytes stored from %3 bytes\n"_s
+                                             .arg(path).arg(storedSize).arg(originalSize).toUtf8());
+            }
+            file->m_dataOffset = out.pos() - RccV4::HeaderSize;
+            writeNumber8(storedSize);
+            writeNumber8(originalSize);
+            if (!writeAll(out, m_out))
+                return writeError();
+            m_out.clear();
+
+            for (qint64 remaining = storedSize; remaining > 0;) {
+                const qint64 n = payload->read(copyBuffer.data(),
+                                               qMin(remaining, qint64(copyBuffer.size())));
+                if (n <= 0)
+                    return fail(u"Could not read the expected data for %1"_s.arg(path));
+                if (!writeAll(out, QByteArrayView(copyBuffer.constData(), n)))
+                    return writeError();
+                remaining -= n;
+            }
+            if (!file->m_isEmpty && source.size() != originalSize)
+                return fail(u"Input size changed while reading %1"_s.arg(path));
+        }
+    }
+
+    const qint64 namesOffset = out.pos();
+    if (!writeDataNames())
+        return false;
+    if (!writeAll(out, m_out))
+        return writeError();
+    m_out.clear();
+
+    const qint64 treeOffset = out.pos();
+    if (!writeDataStructure())
+        return false;
+    if (!writeAll(out, m_out))
+        return writeError();
+    m_out.clear();
+    const qint64 end = out.pos();
+
+    writeString("qres");
+    writeNumber4(RccV4::Version);
+    writeNumber8(treeOffset);
+    writeNumber8(RccV4::HeaderSize);
+    writeNumber8(namesOffset);
+    writeNumber4(m_overallFlags);
+    Q_ASSERT(m_out.size() == RccV4::HeaderSize);
+    if (!out.seek(0) || !writeAll(out, m_out) || !out.seek(end))
+        return writeError();
     return true;
 }
 
@@ -1202,7 +1399,7 @@ bool RCCResourceLibrary::writeDataBlobs()
     Q_ASSERT(m_errorDevice);
     switch (m_format) {
     case C_Code:
-        writeString("static const unsigned char qt_resource_data[] = {\n");
+        writeString("static constexpr const unsigned char qt_resource_data[] = {\n");
         break;
     case Python_Code:
         writeString("qt_resource_data = b\"\\\n");
@@ -1248,7 +1445,7 @@ bool RCCResourceLibrary::writeDataBlobs()
     case Pass1:
         if (offset < 8)
             offset = 8;
-        writeString("\nstatic const unsigned char qt_resource_data[");
+        writeString("\nstatic constexpr const unsigned char qt_resource_data[");
         writeByteArray(QByteArray::number(offset));
         writeString("] = { 'Q', 'R', 'C', '_', 'D', 'A', 'T', 'A' };\n\n");
         break;
@@ -1263,7 +1460,7 @@ bool RCCResourceLibrary::writeDataNames()
     switch (m_format) {
     case C_Code:
     case Pass1:
-        writeString("static const unsigned char qt_resource_name[] = {\n");
+        writeString("static constexpr const unsigned char qt_resource_name[] = {\n");
         break;
     case Python_Code:
         writeString("qt_resource_name = b\"\\\n");
@@ -1289,12 +1486,44 @@ bool RCCResourceLibrary::writeDataNames()
             RCCFileInfo *child = it.value();
             if (child->m_flags & RCCFileInfo::Directory)
                 pending.push(child);
-            if (names.contains(child->m_name)) {
-                child->m_nameOffset = names.value(child->m_name);
+            child->m_nameHash = qt_hash(child->m_name);
+            const auto name = names.tryEmplace(child->m_name, int(offset));
+            if (!name.inserted) {
+                child->m_nameOffset = name.iterator.value();
             } else {
-                names.insert(child->m_name, offset);
+                if (m_formatVersion == RccV4::Version
+                    && (child->m_name.size() > std::numeric_limits<quint16>::max()
+                        || offset + 6 + 2 * child->m_name.size() > std::numeric_limits<int>::max())) {
+                    m_errorDevice->write("RCC v4 name table is too large\n");
+                    return false;
+                }
                 offset = child->writeDataName(*this, offset);
             }
+        }
+        auto &children = file->m_sortedChildren;
+        children = file->m_children.values();
+        std::sort(children.begin(), children.end(), [](const auto *a, const auto *b) {
+            return a->m_nameHash < b->m_nameHash;
+        });
+        if (m_formatVersion == RccV4::Version && children.size() >= RccV4::MinIndexedChildren) {
+            const uint size = RccV4::indexSize(uint(children.size()));
+            // Indexes are optional. Leave space for subsequent names.
+            if (offset + 4LL * size > std::numeric_limits<int>::max() / 2)
+                continue;
+            file->m_indexOffset = uint(offset);
+            QList<uint> table(size, 0);
+            for (qsizetype i = 0; i < children.size(); ++i) {
+                const uint hash = children.at(i)->m_nameHash;
+                if (i && children.at(i - 1)->m_nameHash == hash)
+                    continue;
+                uint slot = RccV4::indexBucket(hash, size - 1);
+                while (table.at(slot))
+                    slot = (slot + 1) & (size - 1);
+                table[slot] = uint(i + 1);
+            }
+            for (uint entry : std::as_const(table))
+                writeNumber4(entry);
+            offset += 4LL * size;
         }
     }
     switch (m_format) {
@@ -1311,21 +1540,12 @@ bool RCCResourceLibrary::writeDataNames()
     return true;
 }
 
-struct qt_rcc_compare_hash
-{
-    typedef bool result_type;
-    result_type operator()(const RCCFileInfo *left, const RCCFileInfo *right) const
-    {
-        return qt_hash(left->m_name) < qt_hash(right->m_name);
-    }
-};
-
 bool RCCResourceLibrary::writeDataStructure()
 {
     switch (m_format) {
     case C_Code:
     case Pass1:
-        writeString("static const unsigned char qt_resource_struct[] = {\n");
+        writeString("static constexpr const unsigned char qt_resource_struct[] = {\n");
         break;
     case Python_Code:
         writeString("qt_resource_struct = b\"\\\n");
@@ -1349,13 +1569,12 @@ bool RCCResourceLibrary::writeDataStructure()
         RCCFileInfo *file = pending.pop();
         file->m_childOffset = offset;
 
-        //sort by hash value for binary lookup
-        QList<RCCFileInfo*> m_children = file->m_children.values();
-        std::sort(m_children.begin(), m_children.end(), qt_rcc_compare_hash());
-
-        //write out the actual data now
-        for (int i = 0; i < m_children.size(); ++i) {
-            RCCFileInfo *child = m_children.at(i);
+        for (auto *child : std::as_const(file->m_sortedChildren)) {
+            if (m_formatVersion == RccV4::Version
+                && offset >= std::numeric_limits<int>::max() / RccV4::NodeSize) {
+                m_errorDevice->write("RCC v4 resource tree is too large\n");
+                return false;
+            }
             ++offset;
             if (child->m_flags & RCCFileInfo::Directory)
                 pending.push(child);
@@ -1368,13 +1587,7 @@ bool RCCResourceLibrary::writeDataStructure()
     while (!pending.isEmpty()) {
         RCCFileInfo *file = pending.pop();
 
-        //sort by hash value for binary lookup
-        QList<RCCFileInfo*> m_children = file->m_children.values();
-        std::sort(m_children.begin(), m_children.end(), qt_rcc_compare_hash());
-
-        //write out the actual data now
-        for (int i = 0; i < m_children.size(); ++i) {
-            RCCFileInfo *child = m_children.at(i);
+        for (auto *child : std::as_const(file->m_sortedChildren)) {
             child->writeDataInfo(*this);
             if (child->m_flags & RCCFileInfo::Directory)
                 pending.push(child);
@@ -1467,7 +1680,9 @@ bool RCCResourceLibrary::writeInitializer()
                 "(int, const unsigned char *, "
                 "const unsigned char *, const unsigned char *);\n\n");
 
-            if (m_overallFlags & (RCCFileInfo::Compressed | RCCFileInfo::CompressedZstd)) {
+            if (m_overallFlags & (RCCFileInfo::Compressed | RCCFileInfo::CompressedZstd
+                                  | RCCFileInfo::CompressedLzma | RCCFileInfo::CompressedLzma2
+                                  | RCCFileInfo::CompressedLzmaCompact)) {
                 // use variable relocations with ELF and Mach-O
                 writeString("#if defined(__ELF__) || defined(__APPLE__)\n");
                 if (m_overallFlags & RCCFileInfo::Compressed) {
@@ -1484,11 +1699,38 @@ bool RCCResourceLibrary::writeInitializer()
                                 "    return qt_resourceFeatureZstd;\n"
                                 "}\n");
                 }
+                if (m_overallFlags & RCCFileInfo::CompressedLzma) {
+                    writeString("static inline unsigned char qResourceFeatureLzma()\n"
+                                "{\n"
+                                "    extern const unsigned char qt_resourceFeatureLzma;\n"
+                                "    return qt_resourceFeatureLzma;\n"
+                                "}\n");
+                }
+                if (m_overallFlags & RCCFileInfo::CompressedLzma2) {
+                    writeString("static inline unsigned char qResourceFeatureLzma2()\n"
+                                "{\n"
+                                "    extern const unsigned char qt_resourceFeatureLzma2;\n"
+                                "    return qt_resourceFeatureLzma2;\n"
+                                "}\n");
+                }
+                if (m_overallFlags & RCCFileInfo::CompressedLzmaCompact) {
+                    writeString("static inline unsigned char qResourceFeatureLzmaCompact()\n"
+                                "{\n"
+                                "    extern const unsigned char qt_resourceFeatureLzmaCompact;\n"
+                                "    return qt_resourceFeatureLzmaCompact;\n"
+                                "}\n");
+                }
                 writeString("#else\n");
                 if (m_overallFlags & RCCFileInfo::Compressed)
                     writeString("unsigned char qResourceFeatureZlib();\n");
                 if (m_overallFlags & RCCFileInfo::CompressedZstd)
                     writeString("unsigned char qResourceFeatureZstd();\n");
+                if (m_overallFlags & RCCFileInfo::CompressedLzma)
+                    writeString("unsigned char qResourceFeatureLzma();\n");
+                if (m_overallFlags & RCCFileInfo::CompressedLzma2)
+                    writeString("unsigned char qResourceFeatureLzma2();\n");
+                if (m_overallFlags & RCCFileInfo::CompressedLzmaCompact)
+                    writeString("unsigned char qResourceFeatureLzmaCompact();\n");
                 writeString("#endif\n\n");
             }
         }
@@ -1545,6 +1787,21 @@ bool RCCResourceLibrary::writeInitializer()
             if (m_overallFlags & RCCFileInfo::CompressedZstd) {
                 writeString("version += ");
                 writeAddNamespaceFunction("qResourceFeatureZstd()");
+                writeString(";\n    ");
+            }
+            if (m_overallFlags & RCCFileInfo::CompressedLzma) {
+                writeString("version += ");
+                writeAddNamespaceFunction("qResourceFeatureLzma()");
+                writeString(";\n    ");
+            }
+            if (m_overallFlags & RCCFileInfo::CompressedLzma2) {
+                writeString("version += ");
+                writeAddNamespaceFunction("qResourceFeatureLzma2()");
+                writeString(";\n    ");
+            }
+            if (m_overallFlags & RCCFileInfo::CompressedLzmaCompact) {
+                writeString("version += ");
+                writeAddNamespaceFunction("qResourceFeatureLzmaCompact()");
                 writeString(";\n    ");
             }
 

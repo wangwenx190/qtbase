@@ -1030,8 +1030,15 @@ static const char **tryFonts = nullptr;
 
 QStringList QWindowsFontDatabaseBase::extraTryFontsForFamily(const QString &family)
 {
+    QString familyName, foundryName;
+    QFontDatabasePrivate::parseFontName(family, foundryName, familyName);
+    auto *db = QFontDatabasePrivate::instance();
+    auto *font = db->family(familyName, QFontDatabasePrivate::RequestFamily);
+    const bool symbol = font && font->ensurePopulated()
+            && (font->writingSystems[QFontDatabase::Symbol] & QtFontFamily::Supported);
+
     QStringList result;
-    if (!QFontDatabase::writingSystems(family).contains(QFontDatabase::Symbol)) {
+    if (!symbol) {
         if (!tryFonts) {
             LANGID lid = GetUserDefaultLangID();
             switch (lid&0xff) {
@@ -1052,15 +1059,10 @@ QStringList QWindowsFontDatabaseBase::extraTryFontsForFamily(const QString &fami
                 break;
             }
         }
-        const QStringList families = QFontDatabase::families();
-        const char **tf = tryFonts;
-        while (tf && *tf) {
-            // QTBUG-31689, family might be an English alias for a localized font name.
-            const QString family = QString::fromLatin1(*tf);
-            if (families.contains(family) || QFontDatabase::hasFamily(family))
-                result << family;
-            ++tf;
-        }
+        // Qt's caller filters these names against the currently known families
+        // and their aliases. The public list APIs would complete the database.
+        for (const char **tf = tryFonts; tf && *tf; ++tf)
+            result << QString::fromLatin1(*tf);
     }
     result.append(QStringLiteral("Segoe UI Emoji"));
     result.append(QStringLiteral("Segoe UI Symbol"));

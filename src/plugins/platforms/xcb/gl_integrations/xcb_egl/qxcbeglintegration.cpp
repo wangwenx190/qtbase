@@ -67,14 +67,41 @@ QXcbEglIntegration::QXcbEglIntegration()
 QXcbEglIntegration::~QXcbEglIntegration()
 {
     if (m_egl_display != EGL_NO_DISPLAY)
-        eglTerminate(m_egl_display);
+        egl().eglTerminate(m_egl_display);
 }
 
 bool QXcbEglIntegration::initialize(QXcbConnection *connection)
 {
     m_connection = connection;
 
-    const char *extensions = eglQueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS);
+    if (q_linuxEglMode() == QLinuxEglMode::Angle) {
+        // ANGLE opens a separate XCB connection using DISPLAY. Refuse an
+        // override to avoid interpreting a Qt window ID on another server.
+        if (qgetenv("DISPLAY") != m_connection->displayName()) {
+            qCWarning(lcQpaGl, "ANGLE on X11 requires the Qt display to match DISPLAY");
+            return false;
+        }
+        m_egl = q_linuxAngleEglApi();
+        if (!m_egl)
+            return false;
+        void *nativeDisplay = nullptr;
+#if QT_CONFIG(xcb_xlib)
+        nativeDisplay = m_connection->xlib_display();
+#endif
+        constexpr EGLint x11Platform = 0x31D5; // EGL_PLATFORM_X11_EXT
+        m_egl_display = q_linuxAngleDisplay(egl(), x11Platform, nativeDisplay);
+        if (m_egl_display == EGL_NO_DISPLAY
+            || !egl().eglInitialize(m_egl_display, nullptr, nullptr)) {
+            qCWarning(lcQpaGl, "Failed to initialize ANGLE EGL on X11 (EGL error 0x%x)",
+                      egl().eglGetError());
+            m_egl_display = EGL_NO_DISPLAY;
+            return false;
+        }
+        m_native_interface_handler.reset(new QXcbEglNativeInterfaceHandler(connection->nativeInterface()));
+        return true;
+    }
+
+    const char *extensions = egl().eglQueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS);
 
 #if QT_CONFIG(xcb_xlib)
     if (extensions && strstr(extensions, "EGL_EXT_platform_x11")) {
@@ -100,12 +127,12 @@ bool QXcbEglIntegration::initialize(QXcbConnection *connection)
 #endif
 
     EGLint major, minor;
-    bool success = eglInitialize(m_egl_display, &major, &minor);
+    bool success = egl().eglInitialize(m_egl_display, &major, &minor);
 #if QT_CONFIG(egl_x11)
     if (!success) {
         m_egl_display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
         qCDebug(lcQpaGl) << "Xcb EGL gl-integration retrying with display" << m_egl_display;
-        success = eglInitialize(m_egl_display, &major, &minor);
+        success = egl().eglInitialize(m_egl_display, &major, &minor);
     }
 #endif
 
@@ -127,21 +154,23 @@ QXcbWindow *QXcbEglIntegration::createWindow(QWindow *window) const
 QPlatformOpenGLContext *QXcbEglIntegration::createPlatformOpenGLContext(QOpenGLContext *context) const
 {
     QXcbScreen *screen = static_cast<QXcbScreen *>(context->screen()->handle());
-    QXcbEglContext *platformContext = new QXcbEglContext(screen->surfaceFormatFor(context->format()),
-                                                         context->shareHandle(),
-                                                         eglDisplay());
+    const auto format = q_linuxEglFormat(screen->surfaceFormatFor(context->format()), egl());
+    auto *platformContext = new QXcbEglContext(format, context->shareHandle(), eglDisplay(),
+                                               nullptr, QEGLPlatformContext::Flags{}, egl());
     return platformContext;
 }
 
 QOpenGLContext *QXcbEglIntegration::createOpenGLContext(EGLContext context, EGLDisplay display, QOpenGLContext *shareContext) const
 {
-    return QEGLPlatformContext::createFrom<QXcbEglContext>(context, display, eglDisplay(), shareContext);
+    return QEGLPlatformContext::createFrom<QXcbEglContext>(context, display, eglDisplay(),
+                                                          shareContext, egl());
 }
 
 QPlatformOffscreenSurface *QXcbEglIntegration::createPlatformOffscreenSurface(QOffscreenSurface *surface) const
 {
     QXcbScreen *screen = static_cast<QXcbScreen *>(surface->screen()->handle());
-    return new QEGLPbuffer(eglDisplay(), screen->surfaceFormatFor(surface->requestedFormat()), surface);
+    const auto format = q_linuxEglFormat(screen->surfaceFormatFor(surface->requestedFormat()), egl());
+    return new QEGLPbuffer(eglDisplay(), format, surface, {}, egl());
 }
 
 bool QXcbEglIntegration::canCreatePlatformOffscreenSurface() const
@@ -155,22 +184,22 @@ xcb_visualid_t QXcbEglIntegration::getCompatibleVisualId(xcb_screen_t *screen, E
     EGLint eglValue = 0;
 
     EGLint configRedSize = 0;
-    eglGetConfigAttrib(eglDisplay(), config, EGL_RED_SIZE, &configRedSize);
+    egl().eglGetConfigAttrib(eglDisplay(), config, EGL_RED_SIZE, &configRedSize);
 
     EGLint configGreenSize = 0;
-    eglGetConfigAttrib(eglDisplay(), config, EGL_GREEN_SIZE, &configGreenSize);
+    egl().eglGetConfigAttrib(eglDisplay(), config, EGL_GREEN_SIZE, &configGreenSize);
 
     EGLint configBlueSize = 0;
-    eglGetConfigAttrib(eglDisplay(), config, EGL_BLUE_SIZE, &configBlueSize);
+    egl().eglGetConfigAttrib(eglDisplay(), config, EGL_BLUE_SIZE, &configBlueSize);
 
     EGLint configAlphaSize = 0;
-    eglGetConfigAttrib(eglDisplay(), config, EGL_ALPHA_SIZE, &configAlphaSize);
+    egl().eglGetConfigAttrib(eglDisplay(), config, EGL_ALPHA_SIZE, &configAlphaSize);
 
-    eglGetConfigAttrib(eglDisplay(), config, EGL_CONFIG_ID, &eglValue);
+    egl().eglGetConfigAttrib(eglDisplay(), config, EGL_CONFIG_ID, &eglValue);
     int configId = eglValue;
 
     // See if EGL provided a valid VisualID:
-    eglGetConfigAttrib(eglDisplay(), config, EGL_NATIVE_VISUAL_ID, &eglValue);
+    egl().eglGetConfigAttrib(eglDisplay(), config, EGL_NATIVE_VISUAL_ID, &eglValue);
     visualId = eglValue;
     if (visualId) {
         // EGL has suggested a visual id, so get the rest of the visual info for that id:
@@ -178,10 +207,10 @@ xcb_visualid_t QXcbEglIntegration::getCompatibleVisualId(xcb_screen_t *screen, E
         if (chosenVisualInfo) {
             // Skip size checks if implementation supports non-matching visual
             // and config (QTBUG-9444).
-            if (q_hasEglExtension(eglDisplay(), "EGL_NV_post_convert_rounding"))
+            if (q_hasEglExtension(eglDisplay(), "EGL_NV_post_convert_rounding", egl()))
                 return visualId;
             // Skip also for i.MX6 where 565 visuals are suggested for the default 444 configs and it works just fine.
-            const char *vendor = eglQueryString(eglDisplay(), EGL_VENDOR);
+            const char *vendor = egl().eglQueryString(eglDisplay(), EGL_VENDOR);
             if (vendor && strstr(vendor, "Vivante"))
                 return visualId;
 

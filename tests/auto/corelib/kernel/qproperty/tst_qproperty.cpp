@@ -30,6 +30,22 @@ class tst_QProperty : public QObject
 {
     Q_OBJECT
 private slots:
+    void signedZero()
+    {
+        QProperty<double> source(0.);
+        QProperty<double> bound([&] { return source.value(); });
+        QProperty<bool> negative([&] { return std::signbit(bound.value()); });
+        int changes = 0;
+        auto observer = bound.onValueChanged([&] { ++changes; });
+        QVERIFY(!negative.value());
+        source = -0.;
+        QVERIFY(negative.value());
+        source = -0.;
+        QCOMPARE(changes, 1);
+        source = 0.;
+        QVERIFY(!negative.value());
+        QCOMPARE(changes, 2);
+    }
     void inheritQUntypedPropertyData();
     void functorBinding();
     void basicDependencies();
@@ -2142,9 +2158,11 @@ struct ThreadSafetyTester : public QObject
 public:
     ThreadSafetyTester(QObject *parent = nullptr) : QObject(parent) {}
 
+    // A fresh storage captures the current thread status even in SDK builds
+    // where the private autotest getter is not exported.
     Q_INVOKABLE bool hasCorrectStatus() const
     {
-        return qGetBindingStorage(this)->status({}) == QtPrivate::getBindingStatus({});
+        return qGetBindingStorage(this)->status({}) == QBindingStorage().status({});
     }
 
     Q_INVOKABLE bool bindingTest()
@@ -2170,7 +2188,7 @@ void tst_QProperty::threadSafety()
     auto obj1 = scopedObj1.data();
     auto child1 = new ThreadSafetyTester(obj1);
     obj1->moveToThread(&workerThread);
-    const auto mainThreadBindingStatus = QtPrivate::getBindingStatus({});
+    const auto mainThreadBindingStatus = QBindingStorage().status({});
     QCOMPARE(qGetBindingStorage(child1)->status({}), nullptr);
     workerThread.start();
 

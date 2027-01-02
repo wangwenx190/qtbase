@@ -126,15 +126,6 @@ Build options:
   -qtinlinenamespace ... Make -qtnamespace an inline namespace
   -qtlibinfix <infix> .. Rename all libQt6*.so to libQt6*<infix>.so.
 
-  -coverage <tool> ..... Instrument with the code coverage tool.
-  -gcov ................ Instrument with the GCov code coverage tool [no]
-
-  -trace [backend] ..... Enable instrumentation with tracepoints.
-                         Currently supported backends are 'etw' (Windows),
-                         'lttng' (Linux), 'hitrace' (HarmonyOS),
-                         'ctf' (Common Trace Format, cross-platform)
-                         or 'yes' for auto-detection. [no]
-
   -sanitize {address|thread|memory|fuzzer-no-link|undefined}
                          Instrument with the specified compiler sanitizer.
                          Note that some sanitizers cannot be combined;
@@ -161,7 +152,9 @@ Build options:
   -static-runtime ...... With -static, use static runtime [no] (Windows only)
 
   -pch ................. Use precompiled headers [auto]
-  -ltcg ................ Use Link Time Code Generation [no]
+  -ltcg ................ Use Link Time Code Generation.
+                         Supported Clang toolchains already enable Full LTO
+                         for optimized shared libraries, plugins, and tools.
   -intelcet ............ Use Intel Control-flow Enforcement Technology [auto]
   -glibc-fortify-source  Use Glibc function fortification [auto]
   -trivial-auto-var-init-pattern
@@ -290,7 +283,6 @@ Core options:
   -icu ................. Enable ICU support [auto]
   -jemalloc ............ Enable jemalloc support and cooperation [no]
   -pcre ................ Select used libpcre2 [system/qt]
-  -zlib ................ Select used zlib [system/qt]
 
   Logging backends:
     -journald .......... Enable journald support [no] (Unix only)

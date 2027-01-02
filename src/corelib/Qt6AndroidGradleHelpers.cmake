@@ -2157,11 +2157,6 @@ function(_qt_internal_android_create_rcc_bundle target deployment_dir)
     add_custom_target(${target}_copy_qml_modules DEPENDS "${qml_modules_stamp}")
     _qt_internal_android_register_deploy_files(${target} "${qml_modules_stamp}")
 
-    set(extra_args "")
-    if(NOT QT_FEATURE_zstd)
-        list(APPEND extra_args "--no-zstd")
-    endif()
-
     set(bundle_rcc "${deployment_dir}/assets/android_rcc_bundle.rcc")
     set(bundle_qrc "${qml_bundle_dir}/android_rcc_bundle.qrc")
     get_filename_component(bundle_rcc_dir "${bundle_rcc}" DIRECTORY)
@@ -2169,7 +2164,7 @@ function(_qt_internal_android_create_rcc_bundle target deployment_dir)
         COMMAND ${CMAKE_COMMAND} -E make_directory "${bundle_rcc_dir}"
         COMMAND ${CMAKE_COMMAND} -E chdir "${qml_bundle_dir}"
             "${rcc_path}" --project -o "${bundle_qrc}"
-        COMMAND "${rcc_path}" --binary ${extra_args}
+        COMMAND "${rcc_path}" --binary
             --root=/android_rcc_bundle/ -o "${bundle_rcc}" "${bundle_qrc}"
         DEPENDS "${qml_modules_stamp}"
         COMMENT "Generating QML resource bundle for ${target}"

@@ -59,8 +59,6 @@ The following table describes the mapping of configure options to CMake argument
 | -qtinlinenamespace                    | -DQT_INLINE_NAMESPACE=ON                          | Make the namespace specified by -qtnamespace an inline one.     |
 | -qtnamespace <name>                   | -DQT_NAMESPACE=<name>                             |                                                                 |
 | -qtlibinfix <infix>                   | -DQT_LIBINFIX=<infix>                             |                                                                 |
-| -coverage <tool>                      | -DINPUT_coverage=<tool>                           | Enables code coverage using the specified tool.                 |
-| -gcov                                 | -DINPUT_coverage=gcov                             | Enables code coverage using the gcov tool.                      |
 | -trace [backend]                      | -DINPUT_trace=yes or -DINPUT_trace=<backend>      |                                                                 |
 |                                       | or -DFEATURE_<backend>                            |                                                                 |
 | -sanitize address                     | -DFEATURE_sanitize_address=ON                     | Directly setting -DECM_ENABLE_SANITIZERS=foo is not supported   |
@@ -143,7 +141,6 @@ The following table describes the mapping of configure options to CMake argument
 | -icu                                  | -DFEATURE_icu=ON                                  |                                                                 |
 | -pcre [system/qt]                     | -DFEATURE_system_pcre2=ON/OFF                     |                                                                 |
 | -pps                                  | n/a                                               | QNX feature. Not available for 6.0.                             |
-| -zlib [system/qt]                     | -DFEATURE_system_zlib=ON/OFF                      |                                                                 |
 | -ssl                                  | -DFEATURE_ssl=ON                                  |                                                                 |
 | -openssl [no/yes/linked/runtime]      | -DINPUT_openssl=no/yes/linked/runtime             |                                                                 |
 | -openssl-linked                       | -DINPUT_openssl=linked                            |                                                                 |

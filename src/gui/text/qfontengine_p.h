@@ -516,6 +516,7 @@ public:
     inline QString fallbackFamilyAt(int at) const { return m_fallbackFamilies.at(at); }
 
     void setFallbackFamiliesList(const QStringList &fallbackFamilies);
+    void setPreferredFallbackFamilies(const QStringList &families);
 
     static uchar highByte(glyph_t glyph); // Used for determining engine
 
@@ -533,10 +534,14 @@ protected:
     virtual QFontEngine *loadEngine(int at);
 
 private:
+    bool hasFallbackEngineAt(int at);
+
     QList<QFontEngine *> m_engines;
     QStringList m_fallbackFamilies;
+    QStringList m_preferredFallbackFamilies;
     const int m_script;
     bool m_fallbackFamiliesQueried;
+    bool m_lastResortFallbacksQueried = false;
 };
 
 class QTestFontEngine : public QFontEngineBox

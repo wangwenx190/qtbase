@@ -12,6 +12,8 @@
 
 QT_BEGIN_NAMESPACE
 
+Q_CORE_EXPORT QByteArray qUncompressZlib(const uchar *data, qsizetype nbytes);
+
 /*!
     \class QShader
     \ingroup painting-3D
@@ -585,7 +587,15 @@ static void readShaderKey(QDataStream *ds, QShaderKey *k)
   */
 QShader QShader::fromSerialized(const QByteArray &data)
 {
-    QByteArray udata = qUncompress(data);
+    // Upstream qsb and Qt's built-in compositor shaders use Qt's zlib
+    // envelope; qsb linked against this fork writes Zstandard instead.
+    constexpr char zstdMagic[] = "\x28\xb5\x2f\xfd";
+    QByteArray udata = data.startsWith(zstdMagic)
+            ? qUncompress(data)
+            : qUncompressZlib(reinterpret_cast<const uchar *>(data.constData()), data.size());
+    if (udata.isEmpty())
+        return {};
+
     QBuffer buf(&udata);
     QDataStream ds(&buf);
     ds.setVersion(QDataStream::Qt_5_10);

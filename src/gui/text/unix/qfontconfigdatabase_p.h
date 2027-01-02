@@ -18,6 +18,8 @@
 #include <qpa/qplatformfontdatabase.h>
 #include <QtGui/private/qfreetypefontdatabase_p.h>
 
+#include <memory>
+
 QT_BEGIN_NAMESPACE
 
 class QFontEngineFT;
@@ -25,8 +27,10 @@ class QFontEngineFT;
 class Q_GUI_EXPORT QFontconfigDatabase : public QFreeTypeFontDatabase
 {
 public:
+    QFontconfigDatabase();
     ~QFontconfigDatabase() override;
     void populateFontDatabase() override;
+    void populateFamily(const QString &familyName) override;
     void invalidate() override;
     bool supportsVariableApplicationFonts() const override;
     QFontEngineMulti *fontEngineMulti(QFontEngine *fontEngine,
@@ -43,6 +47,9 @@ public:
 
 private:
     void setupFontEngine(QFontEngineFT *engine, const QFontDef &fontDef) const;
+
+    struct FontIndex;
+    std::unique_ptr<FontIndex> m_fontIndex;
 };
 
 QT_END_NAMESPACE

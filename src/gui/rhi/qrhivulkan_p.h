@@ -17,6 +17,7 @@
 //
 
 #include "qrhi_p.h"
+#include <optional>
 
 #include <QtCore/private/qflatmap_p.h>
 
@@ -372,8 +373,9 @@ struct QVkCommandBuffer : public QRhiCommandBuffer
         memset(currentVertexOffsets, 0, sizeof(currentVertexOffsets));
         inExternal = false;
         hasShadingRateSet = false;
-        hasCustomScissorSet = false;
-        currentViewport = {};
+        currentViewport.reset();
+        currentScissor.reset();
+        defaultScissorValid = false;
         currentStencilRef = 0;
         stencilRefValid = false;
     }
@@ -382,6 +384,7 @@ struct QVkCommandBuffer : public QRhiCommandBuffer
     bool passUsesSecondaryCb;
     double lastGpuTime = 0;
     QRhiRenderTarget *currentTarget;
+    QSize passPixelSize;
     QRhiGraphicsPipeline *currentGraphicsPipeline;
     QRhiComputePipeline *currentComputePipeline;
     uint currentPipelineGeneration;
@@ -398,8 +401,9 @@ struct QVkCommandBuffer : public QRhiCommandBuffer
     QVarLengthArray<VkCommandBuffer, 4> activeSecondaryCbStack;
     bool inExternal;
     bool hasShadingRateSet;
-    bool hasCustomScissorSet;
-    QRhiViewport currentViewport;
+    std::optional<QRhiViewport> currentViewport;
+    std::optional<QRhiScissor> currentScissor;
+    bool defaultScissorValid;
     quint32 currentStencilRef;
     bool stencilRefValid;
 

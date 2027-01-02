@@ -1166,8 +1166,9 @@ struct QD3D12CommandBuffer : public QRhiCommandBuffer
         currentVertexStrides = {};
         hasShadingRateSet = false;
         hasShadingRateMapSet = false;
-        hasCustomScissorSet = false;
-        currentViewport = {};
+        currentViewport.reset();
+        currentScissor.reset();
+        defaultScissorValid = false;
         currentStencilRef = 0;
         appliedStencilRef.reset();
     }
@@ -1175,6 +1176,7 @@ struct QD3D12CommandBuffer : public QRhiCommandBuffer
     // per-frame
     PassType recordingPass;
     QRhiRenderTarget *currentTarget;
+    QSize passPixelSize;
 
     // per-pass
     QD3D12GraphicsPipeline *currentGraphicsPipeline;
@@ -1191,8 +1193,9 @@ struct QD3D12CommandBuffer : public QRhiCommandBuffer
     std::array<quint32, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> currentVertexStrides;
     bool hasShadingRateSet;
     bool hasShadingRateMapSet;
-    bool hasCustomScissorSet;
-    QRhiViewport currentViewport;
+    std::optional<QRhiViewport> currentViewport;
+    std::optional<QRhiScissor> currentScissor;
+    bool defaultScissorValid;
     quint32 currentStencilRef;
     std::optional<quint32> appliedStencilRef;
 

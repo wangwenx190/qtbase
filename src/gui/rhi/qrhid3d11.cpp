@@ -1038,20 +1038,19 @@ void QRhiD3D11::setGraphicsPipeline(QRhiCommandBuffer *cb, QRhiGraphicsPipeline 
         cbD->currentComputePipeline = nullptr;
         cbD->currentPipelineGeneration = psD->generation;
 
-        QD3D11CommandBuffer::Command &cmd(cbD->commands.get());
-        cmd.cmd = QD3D11CommandBuffer::Command::BindGraphicsPipeline;
-        cmd.args.bindGraphicsPipeline.topology = psD->d3dTopology;
-        cmd.args.bindGraphicsPipeline.inputLayout = psD->inputLayout; // may be null, that's ok
-        cmd.args.bindGraphicsPipeline.dsState = psD->dsState;
-        cmd.args.bindGraphicsPipeline.stencilRef = psD->m_flags.testFlag(QRhiGraphicsPipeline::UsesStencilRef)
+        auto &cmd = cbD->appendPayload(QD3D11CommandBuffer::Command::BindGraphicsPipeline);
+        cmd.bindGraphicsPipeline.topology = psD->d3dTopology;
+        cmd.bindGraphicsPipeline.inputLayout = psD->inputLayout; // may be null, that's ok
+        cmd.bindGraphicsPipeline.dsState = psD->dsState;
+        cmd.bindGraphicsPipeline.stencilRef = psD->m_flags.testFlag(QRhiGraphicsPipeline::UsesStencilRef)
                 ? cbD->currentStencilRef : 0;
-        cmd.args.bindGraphicsPipeline.blendState = psD->blendState;
-        cmd.args.bindGraphicsPipeline.rastState = psD->rastState;
-        cmd.args.bindGraphicsPipeline.vs = psD->vs.shader;
-        cmd.args.bindGraphicsPipeline.hs = psD->hs.shader;
-        cmd.args.bindGraphicsPipeline.ds = psD->ds.shader;
-        cmd.args.bindGraphicsPipeline.gs = psD->gs.shader;
-        cmd.args.bindGraphicsPipeline.fs = psD->fs.shader;
+        cmd.bindGraphicsPipeline.blendState = psD->blendState;
+        cmd.bindGraphicsPipeline.rastState = psD->rastState;
+        cmd.bindGraphicsPipeline.vs = psD->vs.shader;
+        cmd.bindGraphicsPipeline.hs = psD->hs.shader;
+        cmd.bindGraphicsPipeline.ds = psD->ds.shader;
+        cmd.bindGraphicsPipeline.gs = psD->gs.shader;
+        cmd.bindGraphicsPipeline.fs = psD->fs.shader;
     }
 }
 
@@ -1242,31 +1241,35 @@ void QRhiD3D11::setShaderResources(QRhiCommandBuffer *cb, QRhiShaderResourceBind
         }
         cbD->currentSrbGeneration = srbD->generation;
 
-        QD3D11CommandBuffer::Command &cmd(cbD->commands.get());
+        auto &cmd = cbD->commands.get();
         cmd.cmd = QD3D11CommandBuffer::Command::BindShaderResources;
-        cmd.args.bindShaderResources.resourceBatchesIndex = cbD->retainResourceBatches(srbD->resourceBatches);
-        // dynamic offsets have to be applied at the time of executing the bind
-        // operations, not here. A pipeline change means the batches may have
-        // been rebuilt above for a different native resource binding map, so
-        // that must lead to a full rebind, not just updating the offsets.
-        cmd.args.bindShaderResources.offsetOnlyChange = !pipelineChanged && !srbChanged
+        auto &bind = cmd.args.bindShaderResources;
+        bind.resourceBatchesIndex = cbD->retainResourceBatches(srbD->resourceBatches);
+        // A pipeline change can rebuild the batches for a different native
+        // binding map. Only skip the full rebind when just offsets change.
+        bind.offsetOnlyChange = !pipelineChanged && !srbChanged
                 && !srbRebuilt && !srbUpdate && srbD->hasDynamicOffset;
-        cmd.args.bindShaderResources.dynamicOffsetCount = 0;
-        if (srbD->hasDynamicOffset) {
-            if (dynamicOffsetCount < QD3D11CommandBuffer::MAX_DYNAMIC_OFFSET_COUNT) {
-                cmd.args.bindShaderResources.dynamicOffsetCount = dynamicOffsetCount;
-                uint *p = cmd.args.bindShaderResources.dynamicOffsetPairs;
-                for (int i = 0; i < dynamicOffsetCount; ++i) {
-                    const QRhiCommandBuffer::DynamicOffset &dynOfs(dynamicOffsets[i]);
-                    const uint binding = uint(dynOfs.first);
-                    Q_ASSERT(aligned(dynOfs.second, 256u) == dynOfs.second);
-                    const quint32 offsetInConstants = dynOfs.second / 16;
-                    *p++ = binding;
-                    *p++ = offsetInConstants;
-                }
+        int count = srbD->hasDynamicOffset ? dynamicOffsetCount : 0;
+        if (Q_UNLIKELY(uint(count) > QD3D11CommandBuffer::MAX_DYNAMIC_OFFSET_COUNT)) {
+            qWarning("Invalid dynamic offset count (%d, max is %d)",
+                     count, QD3D11CommandBuffer::MAX_DYNAMIC_OFFSET_COUNT);
+            count = 0;
+        }
+        bind.dynamicOffsetCount = quint8(count);
+        if (count) {
+            uint *p;
+            if (count <= QD3D11CommandBuffer::InlineOffsetCount) {
+                p = bind.pairs;
             } else {
-                qWarning("Too many dynamic offsets (%d, max is %d)",
-                         dynamicOffsetCount, QD3D11CommandBuffer::MAX_DYNAMIC_OFFSET_COUNT);
+                auto &payload = cbD->payloads.get();
+                bind.payloadIndex = &payload - cbD->payloads.cbegin();
+                p = payload.dynamicOffsetPairs;
+            }
+            for (int i = 0; i < count; ++i) {
+                const auto &dynOfs = dynamicOffsets[i];
+                Q_ASSERT(aligned(dynOfs.second, 256u) == dynOfs.second);
+                *p++ = uint(dynOfs.first);
+                *p++ = dynOfs.second / 16;
             }
         }
     }
@@ -1313,16 +1316,21 @@ void QRhiD3D11::setVertexInput(QRhiCommandBuffer *cb,
         }
     }
 
-    if (needsBindVBuf) {
-        QD3D11CommandBuffer::Command &cmd(cbD->commands.get());
-        cmd.cmd = QD3D11CommandBuffer::Command::BindVertexBuffers;
-        cmd.args.bindVertexBuffers.startSlot = startBinding;
-        cmd.args.bindVertexBuffers.slotCount = vertexBindingCount;
+    if (needsBindVBuf && vertexBindingCount == 1) {
+        auto &cmd = cbD->commands.get();
+        cmd.cmd = QD3D11CommandBuffer::Command::BindVertexBuffer;
+        cmd.args.bindVertexBuffer = { cbD->currentVertexBuffers[startBinding], startBinding,
+                                      cbD->currentVertexOffsets[startBinding],
+                                      cbD->currentVertexStrides[startBinding] };
+    } else if (needsBindVBuf) {
+        auto &cmd = cbD->appendPayload(QD3D11CommandBuffer::Command::BindVertexBuffers);
+        cmd.bindVertexBuffers.startSlot = startBinding;
+        cmd.bindVertexBuffers.slotCount = vertexBindingCount;
         for (int i = 0; i < vertexBindingCount; ++i) {
             const int inputSlot = startBinding + i;
-            cmd.args.bindVertexBuffers.buffers[i] = cbD->currentVertexBuffers[inputSlot];
-            cmd.args.bindVertexBuffers.offsets[i] = cbD->currentVertexOffsets[inputSlot];
-            cmd.args.bindVertexBuffers.strides[i] = cbD->currentVertexStrides[inputSlot];
+            cmd.bindVertexBuffers.buffers[i] = cbD->currentVertexBuffers[inputSlot];
+            cmd.bindVertexBuffers.offsets[i] = cbD->currentVertexOffsets[inputSlot];
+            cmd.bindVertexBuffers.strides[i] = cbD->currentVertexStrides[inputSlot];
         }
     }
 
@@ -1356,7 +1364,10 @@ void QRhiD3D11::setViewport(QRhiCommandBuffer *cb, const QRhiViewport &viewport)
     QD3D11CommandBuffer *cbD = QRHI_RES(QD3D11CommandBuffer, cb);
     Q_ASSERT(cbD->recordingPass == QD3D11CommandBuffer::RenderPass);
     Q_ASSERT(cbD->currentTarget);
-    const QSize outputSize = cbD->currentTarget->pixelSize();
+    if (cbD->currentViewport == viewport)
+        return;
+
+    const QSize outputSize = cbD->passPixelSize;
 
     // d3d expects top-left, QRhiViewport is bottom-left
     float x, y, w, h;
@@ -1371,6 +1382,7 @@ void QRhiD3D11::setViewport(QRhiCommandBuffer *cb, const QRhiViewport &viewport)
     cmd.args.viewport.h = h;
     cmd.args.viewport.d0 = viewport.minDepth();
     cmd.args.viewport.d1 = viewport.maxDepth();
+    cbD->currentViewport = viewport;
 }
 
 void QRhiD3D11::setScissor(QRhiCommandBuffer *cb, const QRhiScissor &scissor)
@@ -1378,7 +1390,10 @@ void QRhiD3D11::setScissor(QRhiCommandBuffer *cb, const QRhiScissor &scissor)
     QD3D11CommandBuffer *cbD = QRHI_RES(QD3D11CommandBuffer, cb);
     Q_ASSERT(cbD->recordingPass == QD3D11CommandBuffer::RenderPass);
     Q_ASSERT(cbD->currentTarget);
-    const QSize outputSize = cbD->currentTarget->pixelSize();
+    if (cbD->currentScissor == scissor)
+        return;
+
+    const QSize outputSize = cbD->passPixelSize;
 
     // d3d expects top-left, QRhiScissor is bottom-left
     int x, y, w, h;
@@ -1391,6 +1406,7 @@ void QRhiD3D11::setScissor(QRhiCommandBuffer *cb, const QRhiScissor &scissor)
     cmd.args.scissor.y = y;
     cmd.args.scissor.w = w;
     cmd.args.scissor.h = h;
+    cbD->currentScissor = scissor;
 }
 
 void QRhiD3D11::setBlendConstants(QRhiCommandBuffer *cb, const QColor &c)
@@ -1577,9 +1593,8 @@ void QRhiD3D11::debugMarkBegin(QRhiCommandBuffer *cb, const QByteArray &name)
         return;
 
     QD3D11CommandBuffer *cbD = QRHI_RES(QD3D11CommandBuffer, cb);
-    QD3D11CommandBuffer::Command &cmd(cbD->commands.get());
-    cmd.cmd = QD3D11CommandBuffer::Command::DebugMarkBegin;
-    qstrncpy(cmd.args.debugMark.s, name.constData(), sizeof(cmd.args.debugMark.s));
+    auto &cmd = cbD->appendPayload(QD3D11CommandBuffer::Command::DebugMarkBegin);
+    qstrncpy(cmd.debugMark.s, name.constData(), sizeof(cmd.debugMark.s));
 }
 
 void QRhiD3D11::debugMarkEnd(QRhiCommandBuffer *cb)
@@ -1598,9 +1613,8 @@ void QRhiD3D11::debugMarkMsg(QRhiCommandBuffer *cb, const QByteArray &msg)
         return;
 
     QD3D11CommandBuffer *cbD = QRHI_RES(QD3D11CommandBuffer, cb);
-    QD3D11CommandBuffer::Command &cmd(cbD->commands.get());
-    cmd.cmd = QD3D11CommandBuffer::Command::DebugMarkMsg;
-    qstrncpy(cmd.args.debugMark.s, msg.constData(), sizeof(cmd.args.debugMark.s));
+    auto &cmd = cbD->appendPayload(QD3D11CommandBuffer::Command::DebugMarkMsg);
+    qstrncpy(cmd.debugMark.s, msg.constData(), sizeof(cmd.debugMark.s));
 }
 
 const QRhiNativeHandles *QRhiD3D11::nativeHandles(QRhiCommandBuffer *cb)
@@ -1623,9 +1637,8 @@ void QRhiD3D11::endExternal(QRhiCommandBuffer *cb)
     cbD->resetCachedState();
     if (cbD->currentTarget) { // could be compute, no rendertarget then
         QD3D11RenderTargetData *rtD = rtData(cbD->currentTarget);
-        QD3D11CommandBuffer::Command &fbCmd(cbD->commands.get());
-        fbCmd.cmd = QD3D11CommandBuffer::Command::SetRenderTarget;
-        fbCmd.args.setRenderTarget.rtViews = rtD->views;
+        auto &fbCmd = cbD->appendPayload(QD3D11CommandBuffer::Command::SetRenderTarget);
+        fbCmd.setRenderTarget.rtViews = rtD->views;
     }
 }
 
@@ -1673,12 +1686,11 @@ QRhi::FrameOpResult QRhiD3D11::beginFrame(QRhiSwapChain *swapChain, QRhi::BeginF
     ID3D11Query *tsDisjoint = swapChainD->timestamps.disjointQuery[swapChainD->currentTimestampPairIndex];
     const bool recordTimestamps = tsStart && tsDisjoint && !swapChainD->timestamps.active[swapChainD->currentTimestampPairIndex];
 
-    QD3D11CommandBuffer::Command &cmd(swapChainD->cb.commands.get());
-    cmd.cmd = QD3D11CommandBuffer::Command::BeginFrame;
-    cmd.args.beginFrame.tsQuery = recordTimestamps ? tsStart : nullptr;
-    cmd.args.beginFrame.tsDisjointQuery = recordTimestamps ? tsDisjoint : nullptr;
-    cmd.args.beginFrame.swapchainRtv = swapChainD->rt.d.views.rtv[0];
-    cmd.args.beginFrame.swapchainDsv = swapChainD->rt.d.views.dsv;
+    auto &cmd = swapChainD->cb.appendPayload(QD3D11CommandBuffer::Command::BeginFrame);
+    cmd.beginFrame.tsQuery = recordTimestamps ? tsStart : nullptr;
+    cmd.beginFrame.tsDisjointQuery = recordTimestamps ? tsDisjoint : nullptr;
+    cmd.beginFrame.swapchainRtv = swapChainD->rt.d.views.rtv[0];
+    cmd.beginFrame.swapchainDsv = swapChainD->rt.d.views.dsv;
 
     QDxgiVSyncService::instance()->beginFrame(adapterLuid);
 
@@ -1782,12 +1794,11 @@ QRhi::FrameOpResult QRhiD3D11::beginOffscreenFrame(QRhiCommandBuffer **cb, QRhi:
         }
     }
 
-    QD3D11CommandBuffer::Command &cmd(ofr.cbWrapper.commands.get());
-    cmd.cmd = QD3D11CommandBuffer::Command::BeginFrame;
-    cmd.args.beginFrame.tsQuery = ofr.tsQueries[0] ? ofr.tsQueries[0] : nullptr;
-    cmd.args.beginFrame.tsDisjointQuery = ofr.tsDisjointQuery ? ofr.tsDisjointQuery : nullptr;
-    cmd.args.beginFrame.swapchainRtv = nullptr;
-    cmd.args.beginFrame.swapchainDsv = nullptr;
+    auto &cmd = ofr.cbWrapper.appendPayload(QD3D11CommandBuffer::Command::BeginFrame);
+    cmd.beginFrame.tsQuery = ofr.tsQueries[0] ? ofr.tsQueries[0] : nullptr;
+    cmd.beginFrame.tsDisjointQuery = ofr.tsDisjointQuery ? ofr.tsDisjointQuery : nullptr;
+    cmd.beginFrame.swapchainRtv = nullptr;
+    cmd.beginFrame.swapchainDsv = nullptr;
 
     return QRhi::FrameOpSuccess;
 }
@@ -2011,10 +2022,9 @@ void QRhiD3D11::enqueueSubresUpload(QD3D11Texture *texD, QD3D11CommandBuffer *cb
     box.front = is3D ? UINT(layer) : 0u;
     // back, right, bottom are exclusive
     box.back = box.front + 1;
-    QD3D11CommandBuffer::Command &cmd(cbD->commands.get());
-    cmd.cmd = QD3D11CommandBuffer::Command::UpdateSubRes;
-    cmd.args.updateSubRes.dst = texD->textureResource();
-    cmd.args.updateSubRes.dstSubRes = subres;
+    auto &cmd = cbD->appendPayload(QD3D11CommandBuffer::Command::UpdateSubRes);
+    cmd.updateSubRes.dst = texD->textureResource();
+    cmd.updateSubRes.dstSubRes = subres;
 
     const QPoint dp = subresDesc.destinationTopLeft();
     if (!subresDesc.image().isNull()) {
@@ -2028,30 +2038,30 @@ void QRhiD3D11::enqueueSubresUpload(QD3D11Texture *texD, QD3D11CommandBuffer *cb
             size = clampedSubResourceUploadSize(size, dp, level, texD->m_pixelSize);
             if (img.depth() == 32) {
                 const int offset = sp.y() * img.bytesPerLine() + sp.x() * 4;
-                cmd.args.updateSubRes.src = cbD->retainImage(img) + offset;
+                cmd.updateSubRes.src = cbD->retainImage(img) + offset;
             } else {
                 img = img.copy(sp.x(), sp.y(), size.width(), size.height());
                 bpl = img.bytesPerLine();
-                cmd.args.updateSubRes.src = cbD->retainImage(img);
+                cmd.updateSubRes.src = cbD->retainImage(img);
             }
         } else {
             size = clampedSubResourceUploadSize(size, dp, level, texD->m_pixelSize);
-            cmd.args.updateSubRes.src = cbD->retainImage(img);
+            cmd.updateSubRes.src = cbD->retainImage(img);
         }
         box.left = UINT(dp.x());
         box.top = UINT(dp.y());
         box.right = UINT(dp.x() + size.width());
         box.bottom = UINT(dp.y() + size.height());
-        cmd.args.updateSubRes.hasDstBox = true;
-        cmd.args.updateSubRes.dstBox = box;
-        cmd.args.updateSubRes.srcRowPitch = UINT(bpl);
+        cmd.updateSubRes.hasDstBox = true;
+        cmd.updateSubRes.dstBox = box;
+        cmd.updateSubRes.srcRowPitch = UINT(bpl);
     } else if (!subresDesc.data().isEmpty() && isCompressedFormat(texD->m_format)) {
         QSize size = subresDesc.sourceSize().isEmpty() ? q->sizeForMipLevel(level, texD->m_pixelSize)
                                                        : subresDesc.sourceSize();
         size = clampedCompressedSubResourceUploadSizeForSourceData(texD->m_format, size,
                                                                   subresDesc.data().size());
         if (size.height() == 0) {
-            cbD->commands.unget();
+            cbD->discardLastPayload();
             return;
         }
         quint32 bpl = 0;
@@ -2064,10 +2074,10 @@ void QRhiD3D11::enqueueSubresUpload(QD3D11Texture *texD, QD3D11CommandBuffer *cb
         box.top = UINT(aligned(dp.y(), blockDim.height()));
         box.right = UINT(aligned(dp.x() + size.width(), blockDim.width()));
         box.bottom = UINT(aligned(dp.y() + size.height(), blockDim.height()));
-        cmd.args.updateSubRes.hasDstBox = true;
-        cmd.args.updateSubRes.dstBox = box;
-        cmd.args.updateSubRes.src = cbD->retainData(subresDesc.data());
-        cmd.args.updateSubRes.srcRowPitch = bpl;
+        cmd.updateSubRes.hasDstBox = true;
+        cmd.updateSubRes.dstBox = box;
+        cmd.updateSubRes.src = cbD->retainData(subresDesc.data());
+        cmd.updateSubRes.srcRowPitch = bpl;
     } else if (!subresDesc.data().isEmpty()) {
         QSize size = subresDesc.sourceSize().isEmpty() ? q->sizeForMipLevel(level, texD->m_pixelSize)
                                                        : subresDesc.sourceSize();
@@ -2077,7 +2087,7 @@ void QRhiD3D11::enqueueSubresUpload(QD3D11Texture *texD, QD3D11CommandBuffer *cb
         size = clampedSubResourceUploadSizeForSourceData(size, subresDesc.dataStride(),
                                                          bytesPerPixel, subresDesc.data().size());
         if (size.isEmpty()) {
-            cbD->commands.unget();
+            cbD->discardLastPayload();
             return;
         }
         quint32 bpl = 0;
@@ -2089,13 +2099,13 @@ void QRhiD3D11::enqueueSubresUpload(QD3D11Texture *texD, QD3D11CommandBuffer *cb
         box.top = UINT(dp.y());
         box.right = UINT(dp.x() + size.width());
         box.bottom = UINT(dp.y() + size.height());
-        cmd.args.updateSubRes.hasDstBox = true;
-        cmd.args.updateSubRes.dstBox = box;
-        cmd.args.updateSubRes.src = cbD->retainData(subresDesc.data());
-        cmd.args.updateSubRes.srcRowPitch = bpl;
+        cmd.updateSubRes.hasDstBox = true;
+        cmd.updateSubRes.dstBox = box;
+        cmd.updateSubRes.src = cbD->retainData(subresDesc.data());
+        cmd.updateSubRes.srcRowPitch = bpl;
     } else {
         qWarning("Invalid texture upload for %p layer=%d mip=%d", texD, layer, level);
-        cbD->commands.unget();
+        cbD->discardLastPayload();
     }
 }
 
@@ -2115,12 +2125,11 @@ void QRhiD3D11::enqueueResourceUpdates(QRhiCommandBuffer *cb, QRhiResourceUpdate
             QD3D11Buffer *bufD = QRHI_RES(QD3D11Buffer, u.buf);
             Q_ASSERT(bufD->m_type != QRhiBuffer::Dynamic);
             Q_ASSERT(u.offset + u.data.size() <= bufD->m_size);
-            QD3D11CommandBuffer::Command &cmd(cbD->commands.get());
-            cmd.cmd = QD3D11CommandBuffer::Command::UpdateSubRes;
-            cmd.args.updateSubRes.dst = bufD->buffer;
-            cmd.args.updateSubRes.dstSubRes = 0;
-            cmd.args.updateSubRes.src = cbD->retainBufferData(u.data);
-            cmd.args.updateSubRes.srcRowPitch = 0;
+            auto &cmd = cbD->appendPayload(QD3D11CommandBuffer::Command::UpdateSubRes);
+            cmd.updateSubRes.dst = bufD->buffer;
+            cmd.updateSubRes.dstSubRes = 0;
+            cmd.updateSubRes.src = cbD->retainBufferData(u.data);
+            cmd.updateSubRes.srcRowPitch = 0;
             // Specify the region (even when offset is 0 and all data is provided)
             // since the ID3D11Buffer's size is rounded up to be a multiple of 256
             // while the data we have has the original size.
@@ -2129,8 +2138,8 @@ void QRhiD3D11::enqueueResourceUpdates(QRhiCommandBuffer *cb, QRhiResourceUpdate
             box.top = box.front = 0;
             box.back = box.bottom = 1;
             box.right = u.offset + u.data.size(); // no -1: right, bottom, back are exclusive, see D3D11_BOX doc
-            cmd.args.updateSubRes.hasDstBox = true;
-            cmd.args.updateSubRes.dstBox = box;
+            cmd.updateSubRes.hasDstBox = true;
+            cmd.updateSubRes.dstBox = box;
         } else if (u.type == QRhiResourceUpdateBatchPrivate::BufferOp::Read) {
             QD3D11Buffer *bufD = QRHI_RES(QD3D11Buffer, u.buf);
             if (bufD->m_type == QRhiBuffer::Dynamic) {
@@ -2154,22 +2163,21 @@ void QRhiD3D11::enqueueResourceUpdates(QRhiCommandBuffer *cb, QRhiResourceUpdate
                     continue;
                 }
 
-                QD3D11CommandBuffer::Command &cmd(cbD->commands.get());
-                cmd.cmd = QD3D11CommandBuffer::Command::CopySubRes;
-                cmd.args.copySubRes.dst = readback.stagingBuf;
-                cmd.args.copySubRes.dstSubRes = 0;
-                cmd.args.copySubRes.dstX = 0;
-                cmd.args.copySubRes.dstY = 0;
-                cmd.args.copySubRes.dstZ = 0;
-                cmd.args.copySubRes.src = bufD->buffer;
-                cmd.args.copySubRes.srcSubRes = 0;
-                cmd.args.copySubRes.hasSrcBox = true;
+                auto &cmd = cbD->appendPayload(QD3D11CommandBuffer::Command::CopySubRes);
+                cmd.copySubRes.dst = readback.stagingBuf;
+                cmd.copySubRes.dstSubRes = 0;
+                cmd.copySubRes.dstX = 0;
+                cmd.copySubRes.dstY = 0;
+                cmd.copySubRes.dstZ = 0;
+                cmd.copySubRes.src = bufD->buffer;
+                cmd.copySubRes.srcSubRes = 0;
+                cmd.copySubRes.hasSrcBox = true;
                 D3D11_BOX box;
                 box.left = u.offset;
                 box.top = box.front = 0;
                 box.back = box.bottom = 1;
                 box.right = u.offset + u.readSize;
-                cmd.args.copySubRes.srcBox = box;
+                cmd.copySubRes.srcBox = box;
 
                 activeBufferReadbacks.append(readback);
             }
@@ -2178,22 +2186,21 @@ void QRhiD3D11::enqueueResourceUpdates(QRhiCommandBuffer *cb, QRhiResourceUpdate
             QD3D11Buffer *srcD = QRHI_RES(QD3D11Buffer, u.src);
             Q_ASSERT(dstD->m_type != QRhiBuffer::Dynamic && srcD->m_type != QRhiBuffer::Dynamic);
 
-            QD3D11CommandBuffer::Command &cmd(cbD->commands.get());
-            cmd.cmd = QD3D11CommandBuffer::Command::CopySubRes;
-            cmd.args.copySubRes.dst = dstD->buffer;
-            cmd.args.copySubRes.dstSubRes = 0;
-            cmd.args.copySubRes.dstX = u.offset;
-            cmd.args.copySubRes.dstY = 0;
-            cmd.args.copySubRes.dstZ = 0;
-            cmd.args.copySubRes.src = srcD->buffer;
-            cmd.args.copySubRes.srcSubRes = 0;
-            cmd.args.copySubRes.hasSrcBox = true;
+            auto &cmd = cbD->appendPayload(QD3D11CommandBuffer::Command::CopySubRes);
+            cmd.copySubRes.dst = dstD->buffer;
+            cmd.copySubRes.dstSubRes = 0;
+            cmd.copySubRes.dstX = u.offset;
+            cmd.copySubRes.dstY = 0;
+            cmd.copySubRes.dstZ = 0;
+            cmd.copySubRes.src = srcD->buffer;
+            cmd.copySubRes.srcSubRes = 0;
+            cmd.copySubRes.hasSrcBox = true;
             D3D11_BOX box;
             box.left = u.srcOffset;
             box.top = box.front = 0;
             box.back = box.bottom = 1;
             box.right = u.srcOffset + u.readSize;
-            cmd.args.copySubRes.srcBox = box;
+            cmd.copySubRes.srcBox = box;
         } else if (u.type == QRhiResourceUpdateBatchPrivate::BufferOp::Clear) {
             QD3D11Buffer *bufD = QRHI_RES(QD3D11Buffer, u.buf);
             Q_ASSERT(bufD->m_type != QRhiBuffer::Dynamic);
@@ -2236,17 +2243,16 @@ void QRhiD3D11::enqueueResourceUpdates(QRhiCommandBuffer *cb, QRhiResourceUpdate
             srcBox.right = srcBox.left + UINT(copySize.width());
             srcBox.bottom = srcBox.top + UINT(copySize.height());
             srcBox.back = srcBox.front + 1;
-            QD3D11CommandBuffer::Command &cmd(cbD->commands.get());
-            cmd.cmd = QD3D11CommandBuffer::Command::CopySubRes;
-            cmd.args.copySubRes.dst = dstD->textureResource();
-            cmd.args.copySubRes.dstSubRes = dstSubRes;
-            cmd.args.copySubRes.dstX = UINT(dp.x());
-            cmd.args.copySubRes.dstY = UINT(dp.y());
-            cmd.args.copySubRes.dstZ = dstIs3D ? UINT(u.desc.destinationLayer()) : 0u;
-            cmd.args.copySubRes.src = srcD->textureResource();
-            cmd.args.copySubRes.srcSubRes = srcSubRes;
-            cmd.args.copySubRes.hasSrcBox = true;
-            cmd.args.copySubRes.srcBox = srcBox;
+            auto &cmd = cbD->appendPayload(QD3D11CommandBuffer::Command::CopySubRes);
+            cmd.copySubRes.dst = dstD->textureResource();
+            cmd.copySubRes.dstSubRes = dstSubRes;
+            cmd.copySubRes.dstX = UINT(dp.x());
+            cmd.copySubRes.dstY = UINT(dp.y());
+            cmd.copySubRes.dstZ = dstIs3D ? UINT(u.desc.destinationLayer()) : 0u;
+            cmd.copySubRes.src = srcD->textureResource();
+            cmd.copySubRes.srcSubRes = srcSubRes;
+            cmd.copySubRes.hasSrcBox = true;
+            cmd.copySubRes.srcBox = srcBox;
         } else if (u.type == QRhiResourceUpdateBatchPrivate::TextureOp::Read) {
             TextureReadback readback;
             readback.desc = u.rb;
@@ -2293,13 +2299,12 @@ void QRhiD3D11::enqueueResourceUpdates(QRhiCommandBuffer *cb, QRhiResourceUpdate
                 if (swapChainD->sampleDesc.Count > 1) {
                     // Unlike with textures, reading back a multisample swapchain image
                     // has to be supported. Insert a resolve.
-                    QD3D11CommandBuffer::Command &rcmd(cbD->commands.get());
-                    rcmd.cmd = QD3D11CommandBuffer::Command::ResolveSubRes;
-                    rcmd.args.resolveSubRes.dst = swapChainD->backBufferTex;
-                    rcmd.args.resolveSubRes.dstSubRes = 0;
-                    rcmd.args.resolveSubRes.src = swapChainD->msaaTex[swapChainD->currentFrameSlot];
-                    rcmd.args.resolveSubRes.srcSubRes = 0;
-                    rcmd.args.resolveSubRes.format = swapChainD->colorFormat;
+                    auto &rcmd = cbD->appendPayload(QD3D11CommandBuffer::Command::ResolveSubRes);
+                    rcmd.resolveSubRes.dst = swapChainD->backBufferTex;
+                    rcmd.resolveSubRes.dstSubRes = 0;
+                    rcmd.resolveSubRes.src = swapChainD->msaaTex[swapChainD->currentFrameSlot];
+                    rcmd.resolveSubRes.srcSubRes = 0;
+                    rcmd.resolveSubRes.format = swapChainD->colorFormat;
                 }
                 src = swapChainD->backBufferTex;
                 dxgiFormat = swapChainD->colorFormat;
@@ -2334,15 +2339,14 @@ void QRhiD3D11::enqueueResourceUpdates(QRhiCommandBuffer *cb, QRhiResourceUpdate
                 return;
             }
 
-            QD3D11CommandBuffer::Command &cmd(cbD->commands.get());
-            cmd.cmd = QD3D11CommandBuffer::Command::CopySubRes;
-            cmd.args.copySubRes.dst = stagingTex;
-            cmd.args.copySubRes.dstSubRes = 0;
-            cmd.args.copySubRes.dstX = 0;
-            cmd.args.copySubRes.dstY = 0;
-            cmd.args.copySubRes.dstZ = 0;
-            cmd.args.copySubRes.src = src;
-            cmd.args.copySubRes.srcSubRes = subres;
+            auto &cmd = cbD->appendPayload(QD3D11CommandBuffer::Command::CopySubRes);
+            cmd.copySubRes.dst = stagingTex;
+            cmd.copySubRes.dstSubRes = 0;
+            cmd.copySubRes.dstX = 0;
+            cmd.copySubRes.dstY = 0;
+            cmd.copySubRes.dstZ = 0;
+            cmd.copySubRes.src = src;
+            cmd.copySubRes.srcSubRes = subres;
 
             D3D11_BOX srcBox = {};
             srcBox.left = UINT(copyRect.left());
@@ -2353,8 +2357,8 @@ void QRhiD3D11::enqueueResourceUpdates(QRhiCommandBuffer *cb, QRhiResourceUpdate
             srcBox.bottom = srcBox.top + desc.Height;
             srcBox.back = srcBox.front + 1;
             // see the comment above: a depth/stencil source requires a null box
-            cmd.args.copySubRes.hasSrcBox = !isDepthTextureFormat(format);
-            cmd.args.copySubRes.srcBox = srcBox;
+            cmd.copySubRes.hasSrcBox = !isDepthTextureFormat(format);
+            cmd.copySubRes.srcBox = srcBox;
 
             readback.stagingTex = stagingTex;
             readback.byteSize = byteSize;
@@ -2493,28 +2497,27 @@ void QRhiD3D11::beginPass(QRhiCommandBuffer *cb,
 
     cbD->commands.get().cmd = QD3D11CommandBuffer::Command::ResetShaderResources;
 
-    QD3D11CommandBuffer::Command &fbCmd(cbD->commands.get());
-    fbCmd.cmd = QD3D11CommandBuffer::Command::SetRenderTarget;
-    fbCmd.args.setRenderTarget.rtViews = rtD->views;
+    auto &fbCmd = cbD->appendPayload(QD3D11CommandBuffer::Command::SetRenderTarget);
+    fbCmd.setRenderTarget.rtViews = rtD->views;
 
-    QD3D11CommandBuffer::Command &clearCmd(cbD->commands.get());
-    clearCmd.cmd = QD3D11CommandBuffer::Command::Clear;
-    clearCmd.args.clear.rtViews = rtD->views;
-    clearCmd.args.clear.mask = 0;
+    auto &clearCmd = cbD->appendPayload(QD3D11CommandBuffer::Command::Clear);
+    clearCmd.clear.rtViews = rtD->views;
+    clearCmd.clear.mask = 0;
     if (rtD->views.colorAttCount && wantsColorClear)
-        clearCmd.args.clear.mask |= QD3D11CommandBuffer::Command::Color;
+        clearCmd.clear.mask |= QD3D11CommandBuffer::Command::Color;
     if (rtD->views.dsv && wantsDsClear)
-        clearCmd.args.clear.mask |= QD3D11CommandBuffer::Command::Depth | QD3D11CommandBuffer::Command::Stencil;
+        clearCmd.clear.mask |= QD3D11CommandBuffer::Command::Depth | QD3D11CommandBuffer::Command::Stencil;
 
-    clearCmd.args.clear.c[0] = colorClearValue.redF();
-    clearCmd.args.clear.c[1] = colorClearValue.greenF();
-    clearCmd.args.clear.c[2] = colorClearValue.blueF();
-    clearCmd.args.clear.c[3] = colorClearValue.alphaF();
-    clearCmd.args.clear.d = depthStencilClearValue.depthClearValue();
-    clearCmd.args.clear.s = depthStencilClearValue.stencilClearValue();
+    clearCmd.clear.c[0] = colorClearValue.redF();
+    clearCmd.clear.c[1] = colorClearValue.greenF();
+    clearCmd.clear.c[2] = colorClearValue.blueF();
+    clearCmd.clear.c[3] = colorClearValue.alphaF();
+    clearCmd.clear.d = depthStencilClearValue.depthClearValue();
+    clearCmd.clear.s = depthStencilClearValue.stencilClearValue();
 
     cbD->recordingPass = QD3D11CommandBuffer::RenderPass;
     cbD->currentTarget = rt;
+    cbD->passPixelSize = rt->pixelSize();
 
     cbD->resetCachedState();
 }
@@ -2537,46 +2540,45 @@ void QRhiD3D11::endPass(QRhiCommandBuffer *cb, QRhiResourceUpdateBatch *resource
             QD3D11Texture *srcTexD = QRHI_RES(QD3D11Texture, colorAtt.texture());
             QD3D11RenderBuffer *srcRbD = QRHI_RES(QD3D11RenderBuffer, colorAtt.renderBuffer());
             Q_ASSERT(srcTexD || srcRbD);
-            QD3D11CommandBuffer::Command &cmd(cbD->commands.get());
-            cmd.cmd = QD3D11CommandBuffer::Command::ResolveSubRes;
-            cmd.args.resolveSubRes.dst = dstTexD->textureResource();
-            cmd.args.resolveSubRes.dstSubRes = D3D11CalcSubresource(UINT(colorAtt.resolveLevel()),
+            auto &cmd = cbD->appendPayload(QD3D11CommandBuffer::Command::ResolveSubRes);
+            cmd.resolveSubRes.dst = dstTexD->textureResource();
+            cmd.resolveSubRes.dstSubRes = D3D11CalcSubresource(UINT(colorAtt.resolveLevel()),
                                                                     UINT(colorAtt.resolveLayer()),
                                                                     dstTexD->mipLevelCount);
             if (srcTexD) {
-                cmd.args.resolveSubRes.src = srcTexD->textureResource();
+                cmd.resolveSubRes.src = srcTexD->textureResource();
                 if (srcTexD->dxgiFormat != dstTexD->dxgiFormat) {
                     qWarning("Resolve source (%d) and destination (%d) formats do not match",
                              int(srcTexD->dxgiFormat), int(dstTexD->dxgiFormat));
-                    cbD->commands.unget();
+                    cbD->discardLastPayload();
                     continue;
                 }
                 if (srcTexD->sampleDesc.Count <= 1) {
                     qWarning("Cannot resolve a non-multisample texture");
-                    cbD->commands.unget();
+                    cbD->discardLastPayload();
                     continue;
                 }
                 if (srcTexD->m_pixelSize != dstTexD->m_pixelSize) {
                     qWarning("Resolve source and destination sizes do not match");
-                    cbD->commands.unget();
+                    cbD->discardLastPayload();
                     continue;
                 }
             } else {
-                cmd.args.resolveSubRes.src = srcRbD->tex;
+                cmd.resolveSubRes.src = srcRbD->tex;
                 if (srcRbD->dxgiFormat != dstTexD->dxgiFormat) {
                     qWarning("Resolve source (%d) and destination (%d) formats do not match",
                              int(srcRbD->dxgiFormat), int(dstTexD->dxgiFormat));
-                    cbD->commands.unget();
+                    cbD->discardLastPayload();
                     continue;
                 }
                 if (srcRbD->m_pixelSize != dstTexD->m_pixelSize) {
                     qWarning("Resolve source and destination sizes do not match");
-                    cbD->commands.unget();
+                    cbD->discardLastPayload();
                     continue;
                 }
             }
-            cmd.args.resolveSubRes.srcSubRes = D3D11CalcSubresource(0, UINT(colorAtt.layer()), 1);
-            cmd.args.resolveSubRes.format = dstTexD->dxgiFormat;
+            cmd.resolveSubRes.srcSubRes = D3D11CalcSubresource(0, UINT(colorAtt.layer()), 1);
+            cmd.resolveSubRes.format = dstTexD->dxgiFormat;
         }
         if (rtTex->m_desc.depthResolveTexture())
             qWarning("Resolving multisample depth-stencil buffers is not supported with D3D");
@@ -2602,9 +2604,8 @@ void QRhiD3D11::beginComputePass(QRhiCommandBuffer *cb,
     // If the compute shader uses any texture as shader resource, and the texture
     // was render target of previous beginPass, the render target needs to be cleared
     // before shader resources can be reset
-    QD3D11CommandBuffer::Command &fbCmd(cbD->commands.get());
-    fbCmd.cmd = QD3D11CommandBuffer::Command::SetRenderTarget;
-    fbCmd.args.setRenderTarget.rtViews.reset();
+    auto &fbCmd = cbD->appendPayload(QD3D11CommandBuffer::Command::SetRenderTarget);
+    fbCmd.setRenderTarget.rtViews.reset();
 
     QD3D11CommandBuffer::Command &cmd(cbD->commands.get());
     cmd.cmd = QD3D11CommandBuffer::Command::ResetShaderResources;
@@ -3043,13 +3044,12 @@ void QRhiD3D11::executeBufferHostWrites(QD3D11Buffer *bufD)
     }
 }
 
-static void applyDynamicOffsets(UINT *offsets,
+static void applyDynamicOffsets(UINT *offsets, int count,
                                 int batchIndex,
                                 const QRhiBatchedBindings<UINT> *originalBindings,
                                 const QRhiBatchedBindings<UINT> *staticOffsets,
                                 const uint *dynOfsPairs, int dynOfsPairCount)
 {
-    const int count = staticOffsets->batches[batchIndex].resources.count();
     // Make a copy of the offset list, the entries that have no corresponding
     // dynamic offset will continue to use the existing offset value.
     for (int b = 0; b < count; ++b) {
@@ -3093,7 +3093,7 @@ static inline uint clampedResourceCount(uint startSlot, int countSlots, uint max
                                                    batches.ubufoffsets.batches[i].resources.constData(), \
                                                    batches.ubufsizes.batches[i].resources.constData()); \
                 } else { \
-                    applyDynamicOffsets(offsets, i, \
+                    applyDynamicOffsets(offsets, int(count), i, \
                                         &batches.ubuforigbindings, &batches.ubufoffsets, \
                                         dynOfsPairs, dynOfsPairCount); \
                     context->stagePrefixU##SetConstantBuffers1(batches.ubufs.batches[i].startBinding, \
@@ -3147,7 +3147,8 @@ void QRhiD3D11::bindShaderResources(QD3D11CommandBuffer *cbD,
                                     bool offsetOnlyChange,
                                     QD3D11RenderTargetUavUpdateState *rtUavState)
 {
-    UINT offsets[QD3D11CommandBuffer::MAX_DYNAMIC_OFFSET_COUNT];
+    // Includes static bindings in the same batch as the dynamic ones.
+    UINT offsets[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
 
     SETUBUFBATCH(vs, VS)
     SETUBUFBATCH(hs, HS)
@@ -3273,8 +3274,8 @@ void QRhiD3D11::resetShaderResources(QD3D11CommandBuffer *cbD,
 }
 
 #define SETSHADER(StageL, StageU) \
-    if (cmd.args.bindGraphicsPipeline.StageL) { \
-        context->StageU##SetShader(cmd.args.bindGraphicsPipeline.StageL, nullptr, 0); \
+    if (payload.bindGraphicsPipeline.StageL) { \
+        context->StageU##SetShader(payload.bindGraphicsPipeline.StageL, nullptr, 0); \
         currentShaderMask |= StageU##MaskBit; \
     } else if (currentShaderMask & StageU##MaskBit) { \
         context->StageU##SetShader(nullptr, nullptr, 0); \
@@ -3301,20 +3302,23 @@ void QRhiD3D11::executeCommandBuffer(QD3D11CommandBuffer *cbD)
         const QD3D11CommandBuffer::Command &cmd(*it);
         switch (cmd.cmd) {
         case QD3D11CommandBuffer::Command::BeginFrame:
-            if (cmd.args.beginFrame.tsDisjointQuery)
-                context->Begin(cmd.args.beginFrame.tsDisjointQuery);
-            if (cmd.args.beginFrame.tsQuery) {
-                if (cmd.args.beginFrame.swapchainRtv) {
+        {
+            const auto &payload = cbD->payloads.cbegin()[cmd.args.payloadIndex];
+            if (payload.beginFrame.tsDisjointQuery)
+                context->Begin(payload.beginFrame.tsDisjointQuery);
+            if (payload.beginFrame.tsQuery) {
+                if (payload.beginFrame.swapchainRtv) {
                     // The timestamps seem to include vsync time with Present(1), except
                     // when running on a non-primary gpu. This is not ideal. So try working
                     // it around by issuing a semi-fake OMSetRenderTargets early and
                     // writing the first timestamp only afterwards.
-                    cbD->currentRenderTargetViews.setFrom(1, &cmd.args.beginFrame.swapchainRtv, cmd.args.beginFrame.swapchainDsv);
+                    cbD->currentRenderTargetViews.setFrom(1, &payload.beginFrame.swapchainRtv, payload.beginFrame.swapchainDsv);
                     rtUavState.update(cbD->currentRenderTargetViews);
-                    context->OMSetRenderTargets(1, &cmd.args.beginFrame.swapchainRtv, cmd.args.beginFrame.swapchainDsv);
+                    context->OMSetRenderTargets(1, &payload.beginFrame.swapchainRtv, payload.beginFrame.swapchainDsv);
                 }
-                context->End(cmd.args.beginFrame.tsQuery); // no Begin() for D3D11_QUERY_TIMESTAMP
+                context->End(payload.beginFrame.tsQuery); // no Begin() for D3D11_QUERY_TIMESTAMP
             }
+        }
             break;
         case QD3D11CommandBuffer::Command::EndFrame:
             if (cmd.args.endFrame.tsQuery)
@@ -3327,28 +3331,30 @@ void QRhiD3D11::executeCommandBuffer(QD3D11CommandBuffer *cbD)
             break;
         case QD3D11CommandBuffer::Command::SetRenderTarget:
         {
-            cbD->currentRenderTargetViews = cmd.args.setRenderTarget.rtViews;
+            const auto &payload = cbD->payloads.cbegin()[cmd.args.payloadIndex];
+            cbD->currentRenderTargetViews = payload.setRenderTarget.rtViews;
             if (rtUavState.update(cbD->currentRenderTargetViews)) {
-                const UINT colorAttCount = UINT(cmd.args.setRenderTarget.rtViews.colorAttCount);
+                const UINT colorAttCount = UINT(payload.setRenderTarget.rtViews.colorAttCount);
                 context->OMSetRenderTargets(colorAttCount,
-                                            colorAttCount ? cmd.args.setRenderTarget.rtViews.rtv : nullptr,
-                                            cmd.args.setRenderTarget.rtViews.dsv);
+                                            colorAttCount ? payload.setRenderTarget.rtViews.rtv : nullptr,
+                                            payload.setRenderTarget.rtViews.dsv);
             }
         }
             break;
         case QD3D11CommandBuffer::Command::Clear:
         {
-            if (cmd.args.clear.mask & QD3D11CommandBuffer::Command::Color) {
-                for (int i = 0; i < cmd.args.clear.rtViews.colorAttCount; ++i)
-                    context->ClearRenderTargetView(cmd.args.clear.rtViews.rtv[i], cmd.args.clear.c);
+            const auto &payload = cbD->payloads.cbegin()[cmd.args.payloadIndex];
+            if (payload.clear.mask & QD3D11CommandBuffer::Command::Color) {
+                for (int i = 0; i < payload.clear.rtViews.colorAttCount; ++i)
+                    context->ClearRenderTargetView(payload.clear.rtViews.rtv[i], payload.clear.c);
             }
             uint ds = 0;
-            if (cmd.args.clear.mask & QD3D11CommandBuffer::Command::Depth)
+            if (payload.clear.mask & QD3D11CommandBuffer::Command::Depth)
                 ds |= D3D11_CLEAR_DEPTH;
-            if (cmd.args.clear.mask & QD3D11CommandBuffer::Command::Stencil)
+            if (payload.clear.mask & QD3D11CommandBuffer::Command::Stencil)
                 ds |= D3D11_CLEAR_STENCIL;
-            if (ds && cmd.args.clear.rtViews.dsv)
-                context->ClearDepthStencilView(cmd.args.clear.rtViews.dsv, ds, cmd.args.clear.d, UINT8(cmd.args.clear.s));
+            if (ds && payload.clear.rtViews.dsv)
+                context->ClearDepthStencilView(payload.clear.rtViews.dsv, ds, payload.clear.d, UINT8(payload.clear.s));
         }
             break;
         case QD3D11CommandBuffer::Command::Viewport:
@@ -3374,15 +3380,27 @@ void QRhiD3D11::executeCommandBuffer(QD3D11CommandBuffer *cbD)
             context->RSSetScissorRects(1, &r);
         }
             break;
+        case QD3D11CommandBuffer::Command::BindVertexBuffer:
+        {
+            const auto &bind = cmd.args.bindVertexBuffer;
+            contextState.vsHighestActiveVertexBufferBinding = qMax<int>(
+                    contextState.vsHighestActiveVertexBufferBinding, bind.startSlot);
+            context->IASetVertexBuffers(UINT(bind.startSlot), 1, &bind.buffer,
+                                        &bind.stride, &bind.offset);
+        }
+            break;
         case QD3D11CommandBuffer::Command::BindVertexBuffers:
+        {
+            const auto &payload = cbD->payloads.cbegin()[cmd.args.payloadIndex];
             contextState.vsHighestActiveVertexBufferBinding = qMax<int>(
                         contextState.vsHighestActiveVertexBufferBinding,
-                        cmd.args.bindVertexBuffers.startSlot + cmd.args.bindVertexBuffers.slotCount - 1);
-            context->IASetVertexBuffers(UINT(cmd.args.bindVertexBuffers.startSlot),
-                                        UINT(cmd.args.bindVertexBuffers.slotCount),
-                                        cmd.args.bindVertexBuffers.buffers,
-                                        cmd.args.bindVertexBuffers.strides,
-                                        cmd.args.bindVertexBuffers.offsets);
+                        payload.bindVertexBuffers.startSlot + payload.bindVertexBuffers.slotCount - 1);
+            context->IASetVertexBuffers(UINT(payload.bindVertexBuffers.startSlot),
+                                        UINT(payload.bindVertexBuffers.slotCount),
+                                        payload.bindVertexBuffers.buffers,
+                                        payload.bindVertexBuffers.strides,
+                                        payload.bindVertexBuffers.offsets);
+        }
             break;
         case QD3D11CommandBuffer::Command::BindIndexBuffer:
             contextState.vsHasIndexBufferBound = true;
@@ -3392,25 +3410,27 @@ void QRhiD3D11::executeCommandBuffer(QD3D11CommandBuffer *cbD)
             break;
         case QD3D11CommandBuffer::Command::BindGraphicsPipeline:
         {
+            const auto &payload = cbD->payloads.cbegin()[cmd.args.payloadIndex];
             SETSHADER(vs, VS)
             SETSHADER(hs, HS)
             SETSHADER(ds, DS)
             SETSHADER(gs, GS)
             SETSHADER(fs, PS)
-            context->IASetPrimitiveTopology(cmd.args.bindGraphicsPipeline.topology);
-            context->IASetInputLayout(cmd.args.bindGraphicsPipeline.inputLayout);
-            context->OMSetDepthStencilState(cmd.args.bindGraphicsPipeline.dsState, cmd.args.bindGraphicsPipeline.stencilRef);
-            context->OMSetBlendState(cmd.args.bindGraphicsPipeline.blendState, blendConstants, 0xffffffff);
-            context->RSSetState(cmd.args.bindGraphicsPipeline.rastState);
+            context->IASetPrimitiveTopology(payload.bindGraphicsPipeline.topology);
+            context->IASetInputLayout(payload.bindGraphicsPipeline.inputLayout);
+            context->OMSetDepthStencilState(payload.bindGraphicsPipeline.dsState, payload.bindGraphicsPipeline.stencilRef);
+            context->OMSetBlendState(payload.bindGraphicsPipeline.blendState, blendConstants, 0xffffffff);
+            context->RSSetState(payload.bindGraphicsPipeline.rastState);
         }
             break;
         case QD3D11CommandBuffer::Command::BindShaderResources:
-            bindShaderResources(cbD,
-                                *cbD->resourceBatchRetainPool[cmd.args.bindShaderResources.resourceBatchesIndex],
-                                cmd.args.bindShaderResources.dynamicOffsetPairs,
-                                cmd.args.bindShaderResources.dynamicOffsetCount,
-                                cmd.args.bindShaderResources.offsetOnlyChange,
-                                &rtUavState);
+        {
+            const auto &bind = cmd.args.bindShaderResources;
+            const uint *pairs = bind.dynamicOffsetCount <= QD3D11CommandBuffer::InlineOffsetCount
+                    ? bind.pairs : cbD->payloads.cbegin()[bind.payloadIndex].dynamicOffsetPairs;
+            bindShaderResources(cbD, *cbD->resourceBatchRetainPool[bind.resourceBatchesIndex],
+                                pairs, bind.dynamicOffsetCount, bind.offsetOnlyChange, &rtUavState);
+        }
             break;
         case QD3D11CommandBuffer::Command::SetPushConstants:
         {
@@ -3492,38 +3512,53 @@ void QRhiD3D11::executeCommandBuffer(QD3D11CommandBuffer *cbD)
             }
             break;
         case QD3D11CommandBuffer::Command::UpdateSubRes:
+        {
+            const auto &payload = cbD->payloads.cbegin()[cmd.args.payloadIndex];
             // dst can be null (e.g. device lost), but d3d11 dereferences it unconditionally
-            if (cmd.args.updateSubRes.dst) {
-                context->UpdateSubresource(cmd.args.updateSubRes.dst, cmd.args.updateSubRes.dstSubRes,
-                                           cmd.args.updateSubRes.hasDstBox ? &cmd.args.updateSubRes.dstBox : nullptr,
-                                           cmd.args.updateSubRes.src, cmd.args.updateSubRes.srcRowPitch, 0);
+            if (payload.updateSubRes.dst) {
+                context->UpdateSubresource(payload.updateSubRes.dst, payload.updateSubRes.dstSubRes,
+                                           payload.updateSubRes.hasDstBox ? &payload.updateSubRes.dstBox : nullptr,
+                                           payload.updateSubRes.src, payload.updateSubRes.srcRowPitch, 0);
             }
+        }
             break;
         case QD3D11CommandBuffer::Command::CopySubRes:
-            context->CopySubresourceRegion(cmd.args.copySubRes.dst, cmd.args.copySubRes.dstSubRes,
-                                           cmd.args.copySubRes.dstX, cmd.args.copySubRes.dstY, cmd.args.copySubRes.dstZ,
-                                           cmd.args.copySubRes.src, cmd.args.copySubRes.srcSubRes,
-                                           cmd.args.copySubRes.hasSrcBox ? &cmd.args.copySubRes.srcBox : nullptr);
+        {
+            const auto &payload = cbD->payloads.cbegin()[cmd.args.payloadIndex];
+            context->CopySubresourceRegion(payload.copySubRes.dst, payload.copySubRes.dstSubRes,
+                                           payload.copySubRes.dstX, payload.copySubRes.dstY, payload.copySubRes.dstZ,
+                                           payload.copySubRes.src, payload.copySubRes.srcSubRes,
+                                           payload.copySubRes.hasSrcBox ? &payload.copySubRes.srcBox : nullptr);
+        }
             break;
         case QD3D11CommandBuffer::Command::ClearUav:
             context->ClearUnorderedAccessViewUint(cmd.args.clearUav.uav, cmd.args.clearUav.values);
             break;
         case QD3D11CommandBuffer::Command::ResolveSubRes:
-            context->ResolveSubresource(cmd.args.resolveSubRes.dst, cmd.args.resolveSubRes.dstSubRes,
-                                        cmd.args.resolveSubRes.src, cmd.args.resolveSubRes.srcSubRes,
-                                        cmd.args.resolveSubRes.format);
+        {
+            const auto &payload = cbD->payloads.cbegin()[cmd.args.payloadIndex];
+            context->ResolveSubresource(payload.resolveSubRes.dst, payload.resolveSubRes.dstSubRes,
+                                        payload.resolveSubRes.src, payload.resolveSubRes.srcSubRes,
+                                        payload.resolveSubRes.format);
+        }
             break;
         case QD3D11CommandBuffer::Command::GenMip:
             context->GenerateMips(cmd.args.genMip.srv);
             break;
         case QD3D11CommandBuffer::Command::DebugMarkBegin:
-            annotations->BeginEvent(reinterpret_cast<LPCWSTR>(QString::fromLatin1(cmd.args.debugMark.s).utf16()));
+        {
+            const auto &payload = cbD->payloads.cbegin()[cmd.args.payloadIndex];
+            annotations->BeginEvent(reinterpret_cast<LPCWSTR>(QString::fromLatin1(payload.debugMark.s).utf16()));
+        }
             break;
         case QD3D11CommandBuffer::Command::DebugMarkEnd:
             annotations->EndEvent();
             break;
         case QD3D11CommandBuffer::Command::DebugMarkMsg:
-            annotations->SetMarker(reinterpret_cast<LPCWSTR>(QString::fromLatin1(cmd.args.debugMark.s).utf16()));
+        {
+            const auto &payload = cbD->payloads.cbegin()[cmd.args.payloadIndex];
+            annotations->SetMarker(reinterpret_cast<LPCWSTR>(QString::fromLatin1(payload.debugMark.s).utf16()));
+        }
             break;
         case QD3D11CommandBuffer::Command::BindComputePipeline:
             context->CSSetShader(cmd.args.bindComputePipeline.cs, nullptr, 0);

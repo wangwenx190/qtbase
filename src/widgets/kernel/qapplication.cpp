@@ -786,21 +786,54 @@ bool QApplication::compressEvent(QEvent *event, QObject *receiver, QPostEventLis
 
 bool QApplicationPrivate::compressEvent(QEvent *event, QObject *receiver, QPostEventList *postedEvents)
 {
-    // Only compress the following events:
     const QEvent::Type type = event->type();
     switch (type) {
     case QEvent::UpdateRequest:
-    case QEvent::UpdateLater:
     case QEvent::LayoutRequest:
+    case QEvent::LanguageChange: {
+        // No payload to merge. Repeated requests often arrive in bursts
+        // for the same receiver, including while the queue is very short.
+        const auto pending = QSpan(std::as_const(*postedEvents)).subspan(postedEvents->startOffset);
+        if (pending.isEmpty())
+            return false;
+        auto matches = [&](const QPostEvent &candidate) {
+            return candidate.receiver == receiver && candidate.event
+                    && candidate.event->type() == type;
+        };
+        if (matches(pending.back())) {
+            delete event;
+            return true;
+        }
+        // A hint can refer to a different queue or to an already delivered
+        // event. Revalidate under the queue lock, never retain a pointer.
+        qsizetype *hint = nullptr;
+        if (pending.size() >= 32) {
+            static thread_local qsizetype hints[64] = {};
+            hint = &hints[((quintptr(receiver) >> 4) ^ uint(type)) % std::size(hints)];
+            if (*hint < pending.size() && matches(pending[*hint])) {
+                delete event;
+                return true;
+            }
+        }
+        for (qsizetype i = 0; i < pending.size() - 1; ++i) {
+            if (matches(pending[i])) {
+                if (hint)
+                    *hint = i;
+                delete event;
+                return true;
+            }
+        }
+        return false;
+    }
+    case QEvent::UpdateLater:
     case QEvent::Resize:
     case QEvent::Move:
-    case QEvent::LanguageChange:
         break;
     default:
         return QGuiApplicationPrivate::compressEvent(event, receiver, postedEvents);
     }
 
-    // Events before startOffset have already been delivered by sendPostedEvents()
+    // Merge payloads into the first matching pending event.
     const auto pending = QSpan(std::as_const(*postedEvents)).subspan(postedEvents->startOffset);
     for (const auto &postedEvent : pending) {
 
@@ -825,12 +858,8 @@ bool QApplicationPrivate::compressEvent(QEvent *event, QObject *receiver, QPostE
             static_cast<QUpdateLaterEvent *>(postedEvent.event)->m_region +=
                 static_cast<const QUpdateLaterEvent *>(event)->region();
             break;
-        case QEvent::UpdateRequest:
-        case QEvent::LanguageChange:
-        case QEvent::LayoutRequest:
-            break;
         default:
-            continue;
+            Q_UNREACHABLE();
         }
         delete event;
         return true;

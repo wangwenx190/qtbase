@@ -23,6 +23,7 @@
 #include <QtCore/qttypetraits.h>
 
 #include <QtCore/q20functional.h>
+#include <cmath>
 
 QT_BEGIN_NAMESPACE
 
@@ -35,6 +36,17 @@ class QPropertyBindingPrivatePtr;
 using PendingBindingObserverList = QVarLengthArray<QPropertyBindingPrivatePtr>;
 
 namespace QtPrivate {
+// A dependent expression such as 1 / x can observe a change from +0 to -0.
+template<typename T, typename U>
+inline bool propertyValuesEqual(T &&a, U &&b)
+{
+    if constexpr (std::is_floating_point_v<std::remove_reference_t<T>>
+                  && std::is_floating_point_v<std::remove_reference_t<U>>)
+        return a == b && (a != 0 || std::signbit(a) == std::signbit(b));
+    else
+        return bool(std::forward<T>(a) == std::forward<U>(b));
+}
+
 // QPropertyBindingPrivatePtr operates on a RefCountingMixin solely so that we can inline
 // the constructor and copy constructor
 struct RefCounted {
@@ -187,7 +199,7 @@ struct BindingFunctionVTable
                     auto evaluationFunction = static_cast<Callable *>(f);
                     PropertyType newValue = q20::invoke(*evaluationFunction);
                     if constexpr (QTypeTraits::has_operator_equal_v<PropertyType>) {
-                        if (newValue == propertyPtr->valueBypassingBindings())
+                        if (QtPrivate::propertyValuesEqual(newValue, propertyPtr->valueBypassingBindings()))
                             return false;
                     }
                     propertyPtr->setValueBypassingBindings(std::move(newValue));

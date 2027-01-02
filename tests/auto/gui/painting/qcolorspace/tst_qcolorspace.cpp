@@ -10,6 +10,11 @@
 #include <qrgbafloat.h>
 
 #include <private/qcolorspace_p.h>
+#include <private/qcolortransform_p.h>
+#include <QtCore/qfile.h>
+#if QT_CONFIG(thread)
+#include <thread>
+#endif
 
 Q_DECLARE_METATYPE(QColorSpace::NamedColorSpace)
 Q_DECLARE_METATYPE(QColorSpace::Primaries)
@@ -24,6 +29,7 @@ public:
 
 private slots:
     void movable();
+    void iccTransforms();
     void namedColorSpaces_data();
     void namedColorSpaces();
 
@@ -81,6 +87,78 @@ private slots:
 tst_QColorSpace::tst_QColorSpace()
 { }
 
+
+void tst_QColorSpace::iccTransforms()
+{
+    using Intent = QColorSpace::RenderingIntent;
+    const QColorSpace srgb(QColorSpace::SRgb), linear(QColorSpace::SRgbLinear);
+    const auto transform = srgb.transformationToColorSpace(linear, Intent::RelativeColorimetric, true);
+    QVERIFY(!transform.isIdentity());
+    QVERIFY(QColorTransformPrivate::get(transform)->iccTransform);
+    QVERIFY(transform != srgb.transformationToColorSpace(linear, Intent::AbsoluteColorimetric));
+    for (const auto intent : { Intent::Perceptual, Intent::RelativeColorimetric,
+                                Intent::Saturation, Intent::AbsoluteColorimetric }) {
+        const auto t = srgb.transformationToColorSpace(linear, intent);
+        const QRgb pixel = t.map(qRgba(128, 128, 128, 73));
+        QVERIFY(qAbs(qRed(pixel) - 55) <= 1);
+        QCOMPARE(qAlpha(pixel), 73);
+    }
+    const QColorSpace gray(QColorVector::D65Chromaticity(), QColorSpace::TransferFunction::SRgb);
+    const auto toGray = srgb.transformationToColorSpace(gray, Intent::Perceptual);
+    const auto fromGray = gray.transformationToColorSpace(srgb, Intent::Perceptual);
+    QVERIFY(!toGray.isIdentity() && !fromGray.isIdentity());
+    QVERIFY(QColorTransformPrivate::get(toGray)->iccTransform);
+    QVERIFY(QColorTransformPrivate::get(fromGray)->iccTransform);
+    QImage source(513, 1, QImage::Format_RGB32);
+    source.fill(qRgb(0, 0, 0));
+    for (int x = 0; x < source.width(); ++x) {
+        const int v = x % 256;
+        source.setPixel(x, 0, qRgb(v, v, v));
+    }
+    const QImage mono = source.colorTransformed(toGray, QImage::Format_Grayscale8);
+    const QImage back = mono.colorTransformed(fromGray, QImage::Format_RGB32);
+    QCOMPARE(back.size(), source.size());
+    for (int x = 0; x < back.width(); ++x) {
+        const QRgb pixel = back.pixel(x, 0);
+        QVERIFY(qAbs(qRed(pixel) - x % 256) <= 1);
+        QVERIFY(qAbs(qGreen(pixel) - x % 256) <= 1);
+        QVERIFY(qAbs(qBlue(pixel) - x % 256) <= 1);
+    }
+    const auto p3 = QColorSpace(QColorSpace::DisplayP3).transformationToColorSpace(
+            srgb, Intent::RelativeColorimetric);
+    QCOMPARE(p3.map(qRgb(255, 0, 0)), qRgb(255, 0, 0));
+    QImage rgba(513, 4, QImage::Format_ARGB32_Premultiplied);
+    rgba.fill(QColor(128, 128, 128, 192));
+    const auto reference = rgba.colorTransformed(transform);
+    QCOMPARE(reference.pixelColor(512, 3).alpha(), 192);
+    QVERIFY(qAbs(reference.pixelColor(512, 3).red() - 55) <= 2);
+#if QT_CONFIG(thread)
+    QImage other;
+    std::thread thread([&] { other = rgba.colorTransformed(transform); });
+    const auto local = rgba.colorTransformed(transform);
+    thread.join();
+    QCOMPARE(local, reference);
+    QCOMPARE(other, reference);
+#endif
+    QFile file(QFINDTESTDATA("resources/CGATS001Compat-v2-micro.icc"));
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    const auto cmyk = QColorSpace::fromIccProfile(file.readAll());
+    const auto toRgb = cmyk.transformationToColorSpace(srgb);
+    QVERIFY(!toRgb.isIdentity());
+    QVERIFY(QColorTransformPrivate::get(toRgb)->iccTransform);
+    const auto white = toRgb.map(QColor::fromCmykF(0, 0, 0, 0));
+    const auto black = toRgb.map(QColor::fromCmykF(0, 0, 0, 1));
+    QVERIFY(white.lightness() > 220 && black.lightness() < 110);
+    QImage inks(513, 1, QImage::Format_CMYK8888);
+    inks.setColorSpace(cmyk);
+    inks.fill(QColor::fromCmykF(0, 0, 0, 1));
+    QCOMPARE(inks.pixelColor(512, 0), QColor::fromCmyk(0, 0, 0, 255));
+    const QColor ink = QColor::fromCmyk(31, 63, 127, 127);
+    inks.setPixelColor(0, 0, ink);
+    QCOMPARE(inks.pixelColor(0, 0), ink);
+    auto converted = inks.convertedToColorSpace(srgb, QImage::Format_RGB32);
+    QVERIFY(qAbs(converted.pixelColor(512, 0).lightness() - black.lightness()) <= 1);
+}
 
 void tst_QColorSpace::movable()
 {

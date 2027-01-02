@@ -24,6 +24,12 @@ qt_internal_add_test(tst_qfontdatabase
     TESTDATA ${test_data}
 )
 
+qt_internal_extend_target(tst_qfontdatabase
+    CONDITION LINUX AND QT_FEATURE_fontconfig AND TARGET WrapFontconfig::WrapFontconfig
+    DEFINES QT_TEST_FONTCONFIG
+    LIBRARIES WrapFontconfig::WrapFontconfig
+)
+
 # Resources:
 set_source_files_properties("../../../shared/resources/testfont.ttf"
     PROPERTIES QT_RESOURCE_ALIAS "testfont.ttf"

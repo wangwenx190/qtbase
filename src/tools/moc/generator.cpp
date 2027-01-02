@@ -425,6 +425,50 @@ static constexpr auto qt_staticMetaObjectRelocatingContent%s =
 //
 // Finally create and initialize the static meta object
 //
+    // Store offsets, not pointers. Bucket entries are relative indices in
+    // declaration order so a lookup can walk overloads in either direction.
+    QList<uint> nameIndex(QtPrivate::NameTableCount, 0u);
+    auto addNameIndex = [&](QtPrivate::MetaNameIndex kind, const auto &...lists) {
+        const qsizetype count = (lists.size() + ...);
+        if (count < 8)
+            return;
+        uint buckets = 8;
+        while (buckets < count)
+            buckets *= 2;
+        QList<uint> hashes;
+        hashes.reserve(count);
+        auto collect = [&](const auto &list) {
+            for (const auto &entry : list)
+                hashes.append(QtPrivate::metaNameHash(entry.name) & (buckets - 1));
+        };
+        (collect(lists), ...);
+
+        const uint start = nameIndex.size();
+        nameIndex[kind] = start;
+        nameIndex.append(buckets - 1);
+        QList<uint> offsets(buckets + 1, 0u);
+        for (uint bucket : std::as_const(hashes))
+            ++offsets[bucket + 1];
+        for (uint i = 1; i <= buckets; ++i)
+            offsets[i] += offsets[i - 1];
+        nameIndex += offsets;
+        const qsizetype first = nameIndex.size();
+        nameIndex.resize(first + count);
+        for (qsizetype i = 0; i < count; ++i)
+            nameIndex[first + offsets[hashes.at(i)]++] = uint(i);
+    };
+    addNameIndex(QtPrivate::PropertyNames, cdef->propertyList);
+    addNameIndex(QtPrivate::MethodNames, cdef->signalList, cdef->slotList, cdef->methodList);
+    addNameIndex(QtPrivate::EnumNames, cdef->enumList);
+    addNameIndex(QtPrivate::ClassInfoNames, cdef->classInfoList);
+    const bool hasNameIndex = nameIndex.size() > QtPrivate::NameTableCount;
+    if (hasNameIndex) {
+        fprintf(out, "static constexpr unsigned int qt_name_index_%s[] = {",
+                qualifiedClassNameIdentifier.constData());
+        for (qsizetype i = 0; i < nameIndex.size(); ++i)
+            fprintf(out, "%s%u,", i % 16 == 0 ? "\n    " : " ", nameIndex.at(i));
+        fprintf(out, "\n};\n");
+    }
     fprintf(out, "Q_CONSTINIT const QMetaObject %s::staticMetaObject = { {\n",
             cdef->qualified.constData());
 
@@ -453,7 +497,12 @@ static constexpr auto qt_staticMetaObjectRelocatingContent%s =
     fprintf(out, "    qt_staticMetaObjectRelocatingContent%s.metaTypes,\n",
             metaVarNameSuffix.constData());
 
-    fprintf(out, "    nullptr\n} };\n\n");
+    if (hasNameIndex)
+        fprintf(out, "    const_cast<unsigned int *>(qt_name_index_%s)\n",
+                qualifiedClassNameIdentifier.constData());
+    else
+        fprintf(out, "    nullptr\n");
+    fprintf(out, "} };\n\n");
 
 //
 // Generate internal qt_static_metacall() function
@@ -1303,7 +1352,7 @@ void Generator::generateSignal(const FunctionDef *def, int index)
     Q_ASSERT(!def->normalizedType.isEmpty());
     if (def->arguments.isEmpty() && def->normalizedType == "void" && !def->isPrivateSignal) {
         fprintf(out, ")%s\n{\n"
-                "    QMetaObject::activate(%s, &staticMetaObject, %d, nullptr);\n"
+                "    QtMocHelpers::activate<void>(%s, %d, nullptr);\n"
                 "}\n", constQualifier, thisPtr.constData(), index);
         return;
     }
@@ -1333,7 +1382,7 @@ void Generator::generateSignal(const FunctionDef *def, int index)
         fprintf(out, "    %s _t0{};\n", returnType.constData());
     }
 
-    fprintf(out, "    QMetaObject::activate<%s>(%s, &staticMetaObject, %d, ",
+    fprintf(out, "    QtMocHelpers::activate<%s>(%s, %d, ",
             def->normalizedType.constData(), thisPtr.constData(), index);
     if (def->normalizedType == "void") {
         fprintf(out, "nullptr");

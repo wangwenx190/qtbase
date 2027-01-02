@@ -114,8 +114,8 @@ QWaylandGLContext::QWaylandGLContext()
 }
 
 QWaylandGLContext::QWaylandGLContext(EGLDisplay eglDisplay, const QSurfaceFormat &fmt,
-                                     QPlatformOpenGLContext *share)
-    : QEGLPlatformContext(fmt, share, eglDisplay)
+                                     QPlatformOpenGLContext *share, const QEglApi &api)
+    : QEGLPlatformContext(fmt, share, eglDisplay, nullptr, {}, api)
     , m_display(QWaylandIntegration::instance()->display())
 {
     watchReconnection();
@@ -136,8 +136,8 @@ QWaylandGLContext::QWaylandGLContext(EGLDisplay eglDisplay, const QSurfaceFormat
 
     EGLint a = EGL_MIN_SWAP_INTERVAL;
     EGLint b = EGL_MAX_SWAP_INTERVAL;
-    if (!eglGetConfigAttrib(eglDisplay, eglConfig(), a, &a)
-        || !eglGetConfigAttrib(eglDisplay, eglConfig(), b, &b) || a > 0) {
+    if (!egl().eglGetConfigAttrib(eglDisplay, eglConfig(), a, &a)
+        || !egl().eglGetConfigAttrib(eglDisplay, eglConfig(), b, &b) || a > 0) {
         m_supportNonBlockingSwap = false;
     }
     {
@@ -163,18 +163,19 @@ EGLSurface QWaylandGLContext::createTemporaryOffscreenSurface()
 {
     m_wlSurface = m_display->createSurface(nullptr);
     m_eglWindow = wl_egl_window_create(m_wlSurface, 1, 1);
+    if (egl().isAngle)
+        return egl().createAngleWindowSurface(eglDisplay(), eglConfig(), m_eglWindow, nullptr);
 #if QT_CONFIG(egl_extension_platform_wayland)
-    EGLSurface eglSurface =
-            eglCreatePlatformWindowSurface(eglDisplay(), eglConfig(), m_eglWindow, nullptr);
+    return eglCreatePlatformWindowSurface(eglDisplay(), eglConfig(), m_eglWindow, nullptr);
 #else
-    EGLSurface eglSurface = eglCreateWindowSurface(eglDisplay(), eglConfig(), m_eglWindow, nullptr);
+    return eglCreateWindowSurface(eglDisplay(), eglConfig(), (EGLNativeWindowType)m_eglWindow,
+                                  nullptr);
 #endif
-    return eglSurface;
 }
 
 void QWaylandGLContext::destroyTemporaryOffscreenSurface(EGLSurface eglSurface)
 {
-    eglDestroySurface(eglDisplay(), eglSurface);
+    egl().eglDestroySurface(eglDisplay(), eglSurface);
     wl_egl_window_destroy(m_eglWindow);
     m_eglWindow = nullptr;
     wl_surface_destroy(m_wlSurface);
@@ -183,6 +184,7 @@ void QWaylandGLContext::destroyTemporaryOffscreenSurface(EGLSurface eglSurface)
 
 void QWaylandGLContext::runGLChecks()
 {
+    m_glFlush = reinterpret_cast<decltype(m_glFlush)>(getProcAddress("glFlush"));
     bool ok;
     const int doneCurrentWorkAround = qEnvironmentVariableIntValue("QT_WAYLAND_ENABLE_DONECURRENT_WORKAROUND", &ok);
     if (ok) {
@@ -195,7 +197,10 @@ void QWaylandGLContext::runGLChecks()
     } else {
         // Note that even though there is an EGL context current here,
         // QOpenGLContext and QOpenGLFunctions are not yet usable at this stage.
-        const char *renderer = reinterpret_cast<const char *>(glGetString(GL_RENDERER));
+        using GetString = decltype(&glGetString);
+        const auto getString = reinterpret_cast<GetString>(getProcAddress("glGetString"));
+        const char *renderer = getString
+                ? reinterpret_cast<const char *>(getString(GL_RENDERER)) : nullptr;
         if (renderer && strstr(renderer, "Mali")) {
             qCDebug(lcQpaWayland) << "Enabling doneCurrent() workaround for Mali GPU."
                                   << "Set QT_WAYLAND_ENABLE_DONECURRENT_WORKAROUND=0 to disable.";
@@ -252,8 +257,8 @@ bool QWaylandGLContext::makeCurrent(QPlatformSurface *surface)
     // "eglBindAPI defines the current rendering API for EGL in the thread it is called from"
     // Since makeCurrent() can be called from a different thread than the one we created the
     // context in make sure to call eglBindAPI in the correct thread.
-    if (eglQueryAPI() != m_api) {
-        eglBindAPI(m_api);
+    if (egl().eglQueryAPI() != m_api) {
+        egl().eglBindAPI(m_api);
     }
 
     m_currentWindow = static_cast<QWaylandEglWindow *>(surface);
@@ -266,10 +271,14 @@ bool QWaylandGLContext::makeCurrent(QPlatformSurface *surface)
     if (eglSurface == EGL_NO_SURFACE) {
         m_currentWindow->createSurface(size);
         eglSurface = m_currentWindow->eglSurface();
+        if (eglSurface == EGL_NO_SURFACE) {
+            m_currentWindow = nullptr;
+            return false;
+        }
     }
 
-    if (!eglMakeCurrent(eglDisplay(), eglSurface, eglSurface, eglContext())) {
-        qWarning("QWaylandGLContext::makeCurrent: eglError: %#x, this: %p \n", eglGetError(), this);
+    if (!egl().eglMakeCurrent(eglDisplay(), eglSurface, eglSurface, eglContext())) {
+        qWarning("QWaylandGLContext::makeCurrent: eglError: %#x, this: %p \n", egl().eglGetError(), this);
         return false;
     }
     if (!checkGraphicsReset())
@@ -283,7 +292,7 @@ bool QWaylandGLContext::makeCurrent(QPlatformSurface *surface)
 void QWaylandGLContext::doneCurrent()
 {
     m_currentWindow = nullptr;
-    eglMakeCurrent(eglDisplay(), EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    egl().eglMakeCurrent(eglDisplay(), EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 }
 
 void QWaylandGLContext::swapBuffers(QPlatformSurface *surface)
@@ -297,15 +306,16 @@ void QWaylandGLContext::swapBuffers(QPlatformSurface *surface)
     EGLSurface eglSurface = window->eglSurface();
 
     int swapInterval = m_supportNonBlockingSwap ? 0 : format().swapInterval();
-    eglSwapInterval(eglDisplay(), swapInterval);
+    egl().eglSwapInterval(eglDisplay(), swapInterval);
     if (swapInterval == 0 && format().swapInterval() > 0) {
         // Emulating a blocking swap
-        glFlush(); // Flush before waiting so we can swap more quickly when the frame event arrives
+        if (m_glFlush)
+            m_glFlush(); // Flush before waiting for the frame event
         window->waitForFrameSync(100);
     }
     window->handleUpdate();
-    if (!eglSwapBuffers(eglDisplay(), eglSurface))
-        qCWarning(lcQpaWayland, "eglSwapBuffers failed with %#x, surface: %p", eglGetError(), eglSurface);
+    if (!egl().eglSwapBuffers(eglDisplay(), eglSurface))
+        qCWarning(lcQpaWayland, "eglSwapBuffers failed with %#x, surface: %p", egl().eglGetError(), eglSurface);
 }
 
 EGLSurface QWaylandGLContext::eglSurfaceForPlatformSurface(QPlatformSurface *surface)

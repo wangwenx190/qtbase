@@ -20,6 +20,7 @@
 #include "qcolorspace_p.h"
 
 #include <QtCore/qshareddata.h>
+#include <memory>
 #include <QtGui/qrgbafloat.h>
 
 QT_BEGIN_NAMESPACE
@@ -35,6 +36,13 @@ public:
     static QColorTransformPrivate *get(const QColorTransform &q)
     { return q.d.data(); }
 
+    // Shared by all scanlines. Little CMS's mutable one-pixel cache is disabled.
+    std::shared_ptr<void> iccTransform;
+    QColorSpace::RenderingIntent intent = QColorSpace::RenderingIntent::Perceptual;
+    bool blackPointCompensation = false;
+    bool initIcc(const QByteArray &input, const QByteArray &output,
+                 QColorSpace::RenderingIntent renderingIntent, bool compensate);
+    void applyIcc(QColorVector *colors, qsizetype count) const;
     void updateLutsIn() const;
     void updateLutsOut() const;
     bool isIdentity() const;

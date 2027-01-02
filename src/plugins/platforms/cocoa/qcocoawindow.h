@@ -24,6 +24,8 @@
 #include <QtCore/qhash.h>
 #include <QtCore/private/qflatmap_p.h>
 
+#include <memory>
+
 Q_FORWARD_DECLARE_OBJC_CLASS(NSWindow);
 Q_FORWARD_DECLARE_OBJC_CLASS(NSView);
 Q_FORWARD_DECLARE_OBJC_CLASS(NSCursor);
@@ -68,6 +70,8 @@ class QDebug;
 #endif
 
 class QCocoaMenuBar;
+class QCocoaEGLContext;
+class QCocoaEGLWindowSurface;
 
 class QCocoaWindow : public QObject, public QPlatformWindow,
     public QNativeInterface::Private::QCocoaWindow
@@ -226,6 +230,9 @@ public: // for QNSView
     void handleGeometryChange();
     void handleWindowStateChanged(HandleFlags flags = NoHandleFlags);
     void handleExposeEvent(const QRegion &region);
+    bool deferStartupExpose();
+    void updateStartupBackgroundLayer(CALayer *layer);
+    void clearStartupBackground();
 
     static void closeAllPopups();
     static void setupPopupMonitor();
@@ -245,6 +252,12 @@ public: // for QNSView
     static QPointer<QCocoaWindow> s_windowUnderMouse;
 
     bool m_initialized = false;
+    enum class StartupDisplay { Normal, FirstCommit, ExposeQueued };
+    StartupDisplay m_startupDisplay = StartupDisplay::Normal;
+    QObjCWeakPointer<CALayer> m_startupLayer;
+    QCFType<CGColorRef> m_startupBackground;
+    QCFType<CGColorRef> m_originalStartupBackground;
+    bool m_firstShow = true;
     bool m_inSetVisible = false;
     bool m_inSetGeometry = false;
     bool m_inSetStyleMask = false;
@@ -279,6 +292,12 @@ public: // for QNSView
 
 #if QT_CONFIG(vulkan)
     VkSurfaceKHR m_vulkanSurface = nullptr;
+#endif
+
+#if QT_CONFIG(opengl) && QT_CONFIG(egl)
+private:
+    friend class QCocoaEGLContext;
+    std::unique_ptr<QCocoaEGLWindowSurface> m_eglSurface;
 #endif
 };
 

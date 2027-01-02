@@ -1047,6 +1047,34 @@ static constexpr auto createStaticTypeToIdMap()
 }
 static constexpr auto types = createStaticTypeToIdMap();
 
+// Include aliases and keep declaration order for duplicate spellings.
+// The index contains only relative string indices and needs no startup code.
+static constexpr uint staticTypeBucket(QByteArrayView name) noexcept
+{
+    const qsizetype size = name.size();
+    if (!size)
+        return 0;
+    return uint(size) * 131u + uchar(name[0]) * 31u + uchar(name[size / 2]) * 17u
+            + uchar(name[size - 1]);
+}
+
+static constexpr auto staticTypeIndex = [] {
+    constexpr size_t capacity = [] {
+        size_t n = 1;
+        while (n < 2u * types.count())
+            n *= 2;
+        return n;
+    }();
+    std::array<quint16, capacity> result{};
+    for (int i = 0; i < types.count(); ++i) {
+        auto bucket = staticTypeBucket(types.viewAt(i)) % capacity;
+        while (result[bucket])
+            bucket = (bucket + 1) % capacity;
+        result[bucket] = quint16(i + 1);
+    }
+    return result;
+}();
+
 template <typename From, typename To>
 static bool qIntegerConversionFromFPHelper(From from, To *to)
 {
@@ -2962,9 +2990,14 @@ bool QtPrivate::hasRegisteredMutableViewFunctionToIterableMetaAssociation(QMetaT
 */
 static inline int qMetaTypeStaticType(QByteArrayView name)
 {
-    for (int i = 0; i < types.count(); ++i) {
+    Q_ASSERT(!name.isEmpty());
+    constexpr auto capacity = staticTypeIndex.size();
+    auto bucket = staticTypeBucket(name) % capacity;
+    while (const int entry = staticTypeIndex[bucket]) {
+        const int i = entry - 1;
         if (types.viewAt(i) == name)
             return types.typeIdMap[i];
+        bucket = (bucket + 1) % capacity;
     }
     return QMetaType::UnknownType;
 }
@@ -3243,6 +3276,17 @@ QMetaType QMetaType::fromName(QByteArrayView typeName)
 {
     if (typeName.isEmpty())
         return QMetaType();
+
+    // The first primitive names in the old table fit in a single word.
+    // Compare them directly and bind their interfaces at compile time.
+    if (typeName.size() <= 4) {
+        if (typeName == "int")
+            return QMetaType::fromType<int>();
+        if (typeName == "bool")
+            return QMetaType::fromType<bool>();
+        if (typeName == "uint")
+            return QMetaType::fromType<uint>();
+    }
 
     const QtPrivate::QMetaTypeInterface *iface = findMetaTypeByName(typeName);
     if (iface)

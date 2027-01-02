@@ -38,9 +38,6 @@ set(Firebird_MINIMUM_API_VERSION 40) # Firebird 4.0: the driver uses the modern 
 qt_find_package(Firebird MODULE
     PROVIDED_TARGETS Firebird::Client MODULE_NAME sqldrivers QMAKE_LIB firebird)
 qt_find_package(Mimer MODULE PROVIDED_TARGETS MimerSQL::MimerSQL MODULE_NAME sqldrivers QMAKE_LIB mimer)
-if(NOT WIN32 AND QT_FEATURE_system_zlib)
-    qt_add_qmake_lib_dependency(sqlite3 zlib)
-endif()
 
 
 #### Tests

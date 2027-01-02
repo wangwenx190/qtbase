@@ -67,6 +67,7 @@ Q_OBJECT
 private slots:
     void cleanup();
     void sendEventsOnProcessEvents(); // this must be the first test
+    void compressPendingRequests();
     void staticSetup();
 
     void alert();
@@ -167,6 +168,38 @@ public:
         return false;
     }
 };
+
+void tst_QApplication::compressPendingRequests()
+{
+    int argc = 0;
+    QApplication app(argc, nullptr);
+    struct Receiver : QObject {
+        int requests = 0;
+        bool event(QEvent *event) override
+        {
+            if (event->type() == QEvent::LayoutRequest)
+                ++requests;
+            return QObject::event(event);
+        }
+    } receiver, other;
+    for (int i = 0; i < 64; ++i)
+        QCoreApplication::postEvent(&other, new QEvent(QEvent::User));
+    auto request = [&] { QCoreApplication::postEvent(&receiver, new QEvent(QEvent::LayoutRequest)); };
+    request();
+    request();
+    // Priority insertion shifts the remembered position.
+    QCoreApplication::postEvent(&other, new QEvent(QEvent::LayoutRequest), Qt::HighEventPriority);
+    request();
+    QCoreApplication::sendPostedEvents(&receiver);
+    QCOMPARE(receiver.requests, 1);
+    // A delivered event leaves an empty slot until the full drain.
+    QCoreApplication::postEvent(&receiver, new QEvent(QEvent::User));
+    request();
+    request();
+    QCoreApplication::sendPostedEvents();
+    QCOMPARE(receiver.requests, 2);
+    QCOMPARE(other.requests, 1);
+}
 
 void tst_QApplication::sendEventsOnProcessEvents()
 {

@@ -37,48 +37,60 @@ QWaylandEglClientBufferIntegration::QWaylandEglClientBufferIntegration()
 
 QWaylandEglClientBufferIntegration::~QWaylandEglClientBufferIntegration()
 {
-    eglTerminate(m_eglDisplay);
+    if (m_eglDisplay != EGL_NO_DISPLAY)
+        egl().eglTerminate(m_eglDisplay);
 }
 
-void QWaylandEglClientBufferIntegration::initialize(QWaylandDisplay *display)
+static EGLDisplay systemEglDisplay(QWaylandDisplay *display)
 {
 #if QT_CONFIG(egl_extension_platform_wayland)
-    m_eglDisplay = eglGetPlatformDisplay(EGL_PLATFORM_WAYLAND_EXT, display->wl_display(), nullptr);
+    return eglGetPlatformDisplay(EGL_PLATFORM_WAYLAND_EXT, display->wl_display(), nullptr);
 #else
     if (q_hasEglExtension(EGL_NO_DISPLAY, "EGL_EXT_platform_base")) {
         if (q_hasEglExtension(EGL_NO_DISPLAY, "EGL_KHR_platform_wayland") ||
             q_hasEglExtension(EGL_NO_DISPLAY, "EGL_EXT_platform_wayland") ||
             q_hasEglExtension(EGL_NO_DISPLAY, "EGL_MESA_platform_wayland")) {
 
-            static PFNEGLGETPLATFORMDISPLAYEXTPROC eglGetPlatformDisplay = nullptr;
-            if (!eglGetPlatformDisplay)
-                eglGetPlatformDisplay = (PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");
-
-            m_eglDisplay = eglGetPlatformDisplay(EGL_PLATFORM_WAYLAND_KHR, display->wl_display(), nullptr);
+            const auto getDisplay = QEglApi::system().resolve<PFNEGLGETPLATFORMDISPLAYEXTPROC>(
+                    "eglGetPlatformDisplayEXT");
+            if (getDisplay)
+                return getDisplay(EGL_PLATFORM_WAYLAND_KHR, display->wl_display(), nullptr);
         } else {
             qCWarning(lcQpaWayland) << "The EGL implementation does not support the Wayland platform";
-            return;
         }
+        return EGL_NO_DISPLAY;
     } else {
         QByteArray eglPlatform = qgetenv("EGL_PLATFORM");
         if (eglPlatform.isEmpty()) {
             setenv("EGL_PLATFORM","wayland",true);
         }
 
-        m_eglDisplay = eglGetDisplay((EGLNativeDisplayType) display->wl_display());
+        return eglGetDisplay((EGLNativeDisplayType) display->wl_display());
     }
 #endif
+}
 
+void QWaylandEglClientBufferIntegration::initialize(QWaylandDisplay *display)
+{
+    if (q_linuxEglMode() == QLinuxEglMode::Angle) {
+        m_egl = q_linuxAngleEglApi();
+        if (!m_egl)
+            return;
+        m_eglDisplay = q_linuxAngleDisplay(egl(), EGL_PLATFORM_WAYLAND_KHR, display->wl_display());
+    } else {
+        m_eglDisplay = systemEglDisplay(display);
+    }
     m_display = display;
 
     if (m_eglDisplay == EGL_NO_DISPLAY) {
-        qCWarning(lcQpaWayland) << "EGL not available";
+        qCWarning(lcQpaWayland) << (egl().isAngle ? "ANGLE EGL not available on Wayland"
+                                                 : "EGL not available");
         return;
     }
 
     EGLint major,minor;
-    if (!eglInitialize(m_eglDisplay, &major, &minor)) {
-        qCWarning(lcQpaWayland) <<  "Failed to initialize EGL display" << Qt::hex << eglGetError();
+    if (!egl().eglInitialize(m_eglDisplay, &major, &minor)) {
+        qCWarning(lcQpaWayland) << "Failed to initialize EGL display" << Qt::hex << egl().eglGetError();
         m_eglDisplay = EGL_NO_DISPLAY;
         return;
     }
@@ -92,16 +104,16 @@ void QWaylandEglClientBufferIntegration::initialize(QWaylandDisplay *display)
     };
     EGLint rgb888ConfigCount = 0;
     m_hasRgb888WindowConfig =
-            eglChooseConfig(m_eglDisplay, rgb888Attributes, nullptr, 0, &rgb888ConfigCount)
+            egl().eglChooseConfig(m_eglDisplay, rgb888Attributes, nullptr, 0, &rgb888ConfigCount)
             && rgb888ConfigCount > 0;
 
     m_supportsThreading = true;
     if (qEnvironmentVariableIsSet("QT_OPENGL_NO_SANITY_CHECK"))
         return;
 
-    const char *vendor = eglQueryString(m_eglDisplay, EGL_VENDOR);
+    const char *vendor = egl().eglQueryString(m_eglDisplay, EGL_VENDOR);
     for (int i = 0; qwaylandegl_threadedgl_blacklist_vendor[i]; ++i) {
-        if (strstr(vendor, qwaylandegl_threadedgl_blacklist_vendor[i]) != 0) {
+        if (vendor && strstr(vendor, qwaylandegl_threadedgl_blacklist_vendor[i])) {
             m_supportsThreading = false;
             break;
         }
@@ -125,7 +137,7 @@ QWaylandWindow *QWaylandEglClientBufferIntegration::createEglWindow(QWindow *win
 
 QPlatformOpenGLContext *QWaylandEglClientBufferIntegration::createPlatformOpenGLContext(const QSurfaceFormat &glFormat, QPlatformOpenGLContext *share) const
 {
-    return new QWaylandGLContext(m_eglDisplay, adjustedFormat(glFormat), share);
+    return new QWaylandGLContext(m_eglDisplay, adjustedFormat(glFormat), share, egl());
 }
 
 // Returns the format with 8 bits requested for each color channel when no
@@ -141,7 +153,7 @@ QPlatformOpenGLContext *QWaylandEglClientBufferIntegration::createPlatformOpenGL
 QSurfaceFormat
 QWaylandEglClientBufferIntegration::adjustedFormat(const QSurfaceFormat &format) const
 {
-    QSurfaceFormat fmt = format;
+    QSurfaceFormat fmt = q_linuxEglFormat(format, egl());
     if (m_hasRgb888WindowConfig && fmt.redBufferSize() <= 0 && fmt.greenBufferSize() <= 0
         && fmt.blueBufferSize() <= 0) {
         fmt.setRedBufferSize(8);
@@ -153,7 +165,8 @@ QWaylandEglClientBufferIntegration::adjustedFormat(const QSurfaceFormat &format)
 
 QOpenGLContext *QWaylandEglClientBufferIntegration::createOpenGLContext(EGLContext context, EGLDisplay contextDisplay, QOpenGLContext *shareContext) const
 {
-    return QEGLPlatformContext::createFrom<QWaylandGLContext>(context, contextDisplay, m_eglDisplay, shareContext);
+    return QEGLPlatformContext::createFrom<QWaylandGLContext>(context, contextDisplay, m_eglDisplay,
+                                                           shareContext, egl());
 }
 
 bool QWaylandEglClientBufferIntegration::canCreatePlatformOffscreenSurface() const
@@ -163,7 +176,8 @@ bool QWaylandEglClientBufferIntegration::canCreatePlatformOffscreenSurface() con
 
 QPlatformOffscreenSurface *QWaylandEglClientBufferIntegration::createPlatformOffscreenSurface(QOffscreenSurface *surface) const
 {
-    return new QEGLPbuffer(m_eglDisplay, surface->requestedFormat(), surface);
+    return new QEGLPbuffer(m_eglDisplay, q_linuxEglFormat(surface->requestedFormat(), egl()),
+                          surface, {}, egl());
 }
 
 void *QWaylandEglClientBufferIntegration::nativeResource(NativeResource resource)

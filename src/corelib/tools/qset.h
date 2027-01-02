@@ -247,7 +247,12 @@ Q_INLINE_TEMPLATE void QSet<T>::reserve(qsizetype asize) { q_hash.reserve(asize)
 template <class T>
 Q_INLINE_TEMPLATE QSet<T> &QSet<T>::unite(const QSet<T> &other)
 {
-    if (!q_hash.isSharedWith(other.q_hash)) {
+    if (!capacity() && other.size() >= 64 && other.size() >= other.capacity() / 4) {
+        // Clone populated spans without rehashing. Preserve the detached
+        // result of repeated insertions and avoid cloning sparse reserves.
+        q_hash = other.q_hash;
+        q_hash.detach();
+    } else if (!q_hash.isSharedWith(other.q_hash)) {
         for (const T &e : other)
             insert(e);
     }
@@ -304,11 +309,12 @@ Q_INLINE_TEMPLATE QSet<T> &QSet<T>::intersect(const QSet<T> &other)
     } else if (isEmpty() || other.isEmpty()) {
         // any set intersected with the empty set is the empty set
         clear();
-    } else if (q_hash.isDetached()) {
-        // do it in-place:
+    } else if (q_hash.isDetached() && other.capacity() >= size() / 4) {
+        // Rebuild below for a much smaller RHS to avoid repairing every
+        // cluster. Iterating a heavily reserved RHS may itself be expensive.
         removeIf([&other] (const T &e) { return !other.contains(e); });
     } else {
-        // don't detach *this just to remove some items; create a new set
+        // Build from the smaller set, also avoiding a detach if shared.
         *this = intersected_helper(*this, other);
     }
     return *this;
@@ -367,6 +373,11 @@ Q_INLINE_TEMPLATE QSet<T> &QSet<T>::subtract(const QSet<T> &other)
 {
     if (q_hash.isSharedWith(other.q_hash)) {
         clear();
+    } else if (isEmpty()) {
+        return *this;
+    } else if (other.size() > capacity()) {
+        // Also account for sparse, explicitly reserved sets when choosing a side.
+        removeIf([&other](const T &e) { return other.contains(e); });
     } else {
         for (const auto &e : other)
             remove(e);
@@ -377,6 +388,10 @@ Q_INLINE_TEMPLATE QSet<T> &QSet<T>::subtract(const QSet<T> &other)
 template <class T>
 Q_INLINE_TEMPLATE bool QSet<T>::contains(const QSet<T> &other) const
 {
+    if (other.size() > size())
+        return false;
+    if (q_hash.isSharedWith(other.q_hash))
+        return true;
     typename QSet<T>::const_iterator i = other.constBegin();
     while (i != other.constEnd()) {
         if (!contains(*i))
@@ -389,14 +404,7 @@ Q_INLINE_TEMPLATE bool QSet<T>::contains(const QSet<T> &other) const
 template <typename T>
 QList<T> QSet<T>::values() const &
 {
-    QList<T> result;
-    result.reserve(size());
-    typename QSet<T>::const_iterator i = constBegin();
-    while (i != constEnd()) {
-        result.append(*i);
-        ++i;
-    }
-    return result;
+    return q_hash.keys();
 }
 
 template <typename T>

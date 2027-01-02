@@ -133,6 +133,7 @@ qt_internal_add_module(Core
         ipc/qtipccommon.cpp ipc/qtipccommon.h ipc/qtipccommon_p.h
         io/qabstractfileengine.cpp io/qabstractfileengine_p.h
         io/qbuffer.cpp io/qbuffer.h
+        io/qcompression.cpp
         io/qdataurl.cpp io/qdataurl_p.h
         io/qdebug.cpp io/qdebug.h io/qdebug_p.h
         io/qdir.cpp io/qdir.h io/qdir_p.h
@@ -155,7 +156,7 @@ qt_internal_add_module(Core
         io/qloggingcategory.cpp io/qloggingcategory.h io/qloggingcategory_p.h
         io/qloggingregistry.cpp io/qloggingregistry_p.h
         io/qnoncontiguousbytedevice.cpp io/qnoncontiguousbytedevice_p.h
-        io/qresource.cpp io/qresource.h io/qresource_p.h
+        io/qresource.cpp io/qresource.h io/qresource_p.h io/qresourceformat_p.h
         io/qresource_iterator.cpp io/qresource_iterator_p.h
         io/qsavefile.cpp io/qsavefile.h io/qsavefile_p.h
         io/qstandardpaths.cpp io/qstandardpaths.h
@@ -403,6 +404,9 @@ qt_internal_add_module(Core
         ../3rdparty/sha3
         ../3rdparty/rfc6234
         ../3rdparty/tinycbor
+        # BundledZLIB also contains these codecs, each with a separate origin.
+        ../3rdparty/zlib/zstd
+        ../3rdparty/zlib/lzma
     ELF_LINKER_DYNAMIC_LIST
         QtCore.dynlist.in
 )
@@ -900,7 +904,7 @@ qt_internal_extend_target(Core CONDITION QT_FEATURE_std_atomic64
         WrapAtomic::WrapAtomic
 )
 
-qt_internal_extend_target(Core CONDITION NOT QT_FEATURE_system_zlib
+qt_internal_extend_target(Core
     LIBRARIES
         Qt::ZlibPrivate
 )
@@ -1005,6 +1009,9 @@ qt_internal_extend_target(Core CONDITION QT_FEATURE_icu OR ANDROID
         text/qcollator_icu.cpp
 )
 
+if(QT_FEATURE_icu AND QT_STATIC_ICU)
+    target_compile_definitions(Core PRIVATE U_STATIC_IMPLEMENTATION)
+endif()
 qt_internal_extend_target(Core CONDITION QT_FEATURE_icu
     SOURCES
         text/qlocale_icu.cpp
@@ -1147,11 +1154,6 @@ qt_internal_extend_target(Core CONDITION QT_FEATURE_datetimeparser
         time/qdatetimeparser.cpp time/qdatetimeparser_p.h
         parse/qtparsetemporal.cpp parse/qtparsetemporal_p.h
         parse/qtparsetimezone.cpp parse/qtparsetimezone_p.h
-)
-
-qt_internal_extend_target(Core CONDITION QT_FEATURE_zstd
-    LIBRARIES
-        WrapZSTD::WrapZSTD
 )
 
 qt_internal_extend_target(Core CONDITION QT_FEATURE_filesystemwatcher
@@ -1583,11 +1585,6 @@ if(QT_FEATURE_mimetype AND QT_FEATURE_mimetype_database)
         set(archiving_api "External")
     else()
         set(archiving_api "CMake")
-        if(QT_FEATURE_zstd AND NOT QT_CMAKE_ZSTD_SUPPORT)
-            message(FATAL_ERROR
-                "CMake was not built with zstd support. "
-                "Rebuild CMake or set QT_AVOID_CMAKE_ARCHIVING_API=ON.")
-        endif()
     endif()
 
     if(DEFINED INPUT_mimetype_database_compression)
@@ -1599,15 +1596,8 @@ if(QT_FEATURE_mimetype AND QT_FEATURE_mimetype_database)
             " ${INPUT_mimetype_database_compression}\nSupported compression types:\n"
             "    ${supported_compression_types}")
         endif()
-        if(compression_type STREQUAL "zstd" AND NOT QT_FEATURE_zstd)
-            message(FATAL_ERROR
-                "zstd compression is selected for mime type database, but the 'zstd'"
-                " feature is disabled.")
-        endif()
-    elseif(QT_FEATURE_zstd)
-        set(compression_type "zstd")
     else()
-        set(compression_type "gzip")
+        set(compression_type "zstd")
     endif()
 
     if(QT_INTERNAL_ENABLE_VERBOSE_MIME_DATABASE_COMPRESSION)
@@ -1655,6 +1645,8 @@ qt_internal_extend_target(Core CONDITION WASM
         kernel/qeventdispatcher_wasm.cpp kernel/qeventdispatcher_wasm_p.h
 )
 
+# Tracepoint instrumentation is not built in this fork.
+#[=[
 qt_internal_extend_target(Core CONDITION QT_FEATURE_hitrace
     SOURCES
         tracing/qhitrace.cpp tracing/qhitrace_p.h
@@ -1673,6 +1665,7 @@ qt_internal_extend_target(Core CONDITION QT_FEATURE_tracecallback
     SOURCES
         tracing/qtracecallback.cpp tracing/qtracecallback_p.h
 )
+]=]
 
 # This file is included by qmutex.cpp
 set_source_files_properties(

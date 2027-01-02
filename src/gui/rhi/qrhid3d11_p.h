@@ -17,6 +17,7 @@
 //
 
 #include "qrhi_p.h"
+#include <optional>
 #include <rhi/qshaderdescription.h>
 #include <QWindow>
 
@@ -418,6 +419,7 @@ struct QD3D11CommandBuffer : public QRhiCommandBuffer
 
     // these must be kept at a reasonably low value otherwise sizeof Command explodes
     static const int MAX_DYNAMIC_OFFSET_COUNT = 8;
+    static constexpr int InlineOffsetCount = 2;
     static const int MAX_VERTEX_BUFFER_BINDING_COUNT = 8;
 
     struct Command {
@@ -429,6 +431,7 @@ struct QD3D11CommandBuffer : public QRhiCommandBuffer
             Clear,
             Viewport,
             Scissor,
+            BindVertexBuffer,
             BindVertexBuffers,
             BindIndexBuffer,
             BindGraphicsPipeline,
@@ -461,26 +464,11 @@ struct QD3D11CommandBuffer : public QRhiCommandBuffer
         // dependency on the QRhi* resource objects themselves anymore in the
         // command list.
         union Args {
-            struct {
-                ID3D11Query *tsQuery;
-                ID3D11Query *tsDisjointQuery;
-                ID3D11RenderTargetView *swapchainRtv;
-                ID3D11DepthStencilView *swapchainDsv;
-            } beginFrame;
+            qsizetype payloadIndex;
             struct {
                 ID3D11Query *tsQuery;
                 ID3D11Query *tsDisjointQuery;
             } endFrame;
-            struct {
-                QD3D11RenderTargetData::Views rtViews;
-            } setRenderTarget;
-            struct {
-                QD3D11RenderTargetData::Views rtViews;
-                int mask;
-                float c[4];
-                float d;
-                quint32 s;
-            } clear;
             struct {
                 float x, y, w, h;
                 float d0, d1;
@@ -489,36 +477,25 @@ struct QD3D11CommandBuffer : public QRhiCommandBuffer
                 int x, y, w, h;
             } scissor;
             struct {
+                ID3D11Buffer *buffer;
                 int startSlot;
-                int slotCount;
-                ID3D11Buffer *buffers[MAX_VERTEX_BUFFER_BINDING_COUNT];
-                UINT offsets[MAX_VERTEX_BUFFER_BINDING_COUNT];
-                UINT strides[MAX_VERTEX_BUFFER_BINDING_COUNT];
-            } bindVertexBuffers;
+                UINT offset;
+                UINT stride;
+            } bindVertexBuffer;
+            struct {
+                int resourceBatchesIndex;
+                bool offsetOnlyChange;
+                quint8 dynamicOffsetCount;
+                union {
+                    uint pairs[InlineOffsetCount * 2]; // binding, offsetInConstants
+                    qsizetype payloadIndex;
+                };
+            } bindShaderResources;
             struct {
                 ID3D11Buffer *buffer;
                 quint32 offset;
                 DXGI_FORMAT format;
             } bindIndexBuffer;
-            struct {
-                D3D11_PRIMITIVE_TOPOLOGY topology;
-                ID3D11InputLayout *inputLayout;
-                ID3D11DepthStencilState *dsState;
-                quint32 stencilRef;
-                ID3D11BlendState *blendState;
-                ID3D11RasterizerState *rastState;
-                ID3D11VertexShader *vs;
-                ID3D11HullShader *hs;
-                ID3D11DomainShader *ds;
-                ID3D11GeometryShader *gs;
-                ID3D11PixelShader *fs;
-            } bindGraphicsPipeline;
-            struct {
-                int resourceBatchesIndex;
-                bool offsetOnlyChange;
-                int dynamicOffsetCount;
-                uint dynamicOffsetPairs[MAX_DYNAMIC_OFFSET_COUNT * 2]; // binding, offsetInConstants
-            } bindShaderResources;
             struct {
                 ID3D11Buffer *buffer;
                 quint32 dataOffset; // into pushConstantPool
@@ -560,41 +537,12 @@ struct QD3D11CommandBuffer : public QRhiCommandBuffer
                 quint32 stride;
             } drawIndexedIndirect;
             struct {
-                ID3D11Resource *dst;
-                UINT dstSubRes;
-                bool hasDstBox;
-                D3D11_BOX dstBox;
-                const void *src; // must come from retain*()
-                UINT srcRowPitch;
-            } updateSubRes;
-            struct {
-                ID3D11Resource *dst;
-                UINT dstSubRes;
-                UINT dstX;
-                UINT dstY;
-                UINT dstZ;
-                ID3D11Resource *src;
-                UINT srcSubRes;
-                bool hasSrcBox;
-                D3D11_BOX srcBox;
-            } copySubRes;
-            struct {
                 ID3D11UnorderedAccessView *uav;
                 UINT values[4];
             } clearUav;
             struct {
-                ID3D11Resource *dst;
-                UINT dstSubRes;
-                ID3D11Resource *src;
-                UINT srcSubRes;
-                DXGI_FORMAT format;
-            } resolveSubRes;
-            struct {
                 ID3D11ShaderResourceView *srv;
             } genMip;
-            struct {
-                char s[64];
-            } debugMark;
             struct {
                 ID3D11ComputeShader *cs;
             } bindComputePipeline;
@@ -609,6 +557,78 @@ struct QD3D11CommandBuffer : public QRhiCommandBuffer
             } dispatchIndirect;
         } args;
     };
+    static_assert(sizeof(Command) <= 32);
+
+    // Keep draw and dynamic state records compact. Large payloads are
+    // indexed, never addressed by pointer: either stream may reallocate.
+    union Payload {
+        struct {
+            ID3D11Query *tsQuery;
+            ID3D11Query *tsDisjointQuery;
+            ID3D11RenderTargetView *swapchainRtv;
+            ID3D11DepthStencilView *swapchainDsv;
+        } beginFrame;
+        struct {
+            QD3D11RenderTargetData::Views rtViews;
+        } setRenderTarget;
+        struct {
+            QD3D11RenderTargetData::Views rtViews;
+            int mask;
+            float c[4];
+            float d;
+            quint32 s;
+        } clear;
+        struct {
+            int startSlot;
+            int slotCount;
+            ID3D11Buffer *buffers[MAX_VERTEX_BUFFER_BINDING_COUNT];
+            UINT offsets[MAX_VERTEX_BUFFER_BINDING_COUNT];
+            UINT strides[MAX_VERTEX_BUFFER_BINDING_COUNT];
+        } bindVertexBuffers;
+        struct {
+            D3D11_PRIMITIVE_TOPOLOGY topology;
+            ID3D11InputLayout *inputLayout;
+            ID3D11DepthStencilState *dsState;
+            quint32 stencilRef;
+            ID3D11BlendState *blendState;
+            ID3D11RasterizerState *rastState;
+            ID3D11VertexShader *vs;
+            ID3D11HullShader *hs;
+            ID3D11DomainShader *ds;
+            ID3D11GeometryShader *gs;
+            ID3D11PixelShader *fs;
+        } bindGraphicsPipeline;
+        uint dynamicOffsetPairs[MAX_DYNAMIC_OFFSET_COUNT * 2];
+        struct {
+            ID3D11Resource *dst;
+            UINT dstSubRes;
+            bool hasDstBox;
+            D3D11_BOX dstBox;
+            const void *src; // must come from retain*()
+            UINT srcRowPitch;
+        } updateSubRes;
+        struct {
+            ID3D11Resource *dst;
+            UINT dstSubRes;
+            UINT dstX;
+            UINT dstY;
+            UINT dstZ;
+            ID3D11Resource *src;
+            UINT srcSubRes;
+            bool hasSrcBox;
+            D3D11_BOX srcBox;
+        } copySubRes;
+        struct {
+            ID3D11Resource *dst;
+            UINT dstSubRes;
+            ID3D11Resource *src;
+            UINT srcSubRes;
+            DXGI_FORMAT format;
+        } resolveSubRes;
+        struct {
+            char s[64];
+        } debugMark;
+    };
 
     enum PassType {
         NoPass,
@@ -617,9 +637,30 @@ struct QD3D11CommandBuffer : public QRhiCommandBuffer
     };
 
     QRhiBackendCommandList<Command> commands;
+    QRhiBackendCommandList<Payload, 64> payloads;
+
+    Payload &appendPayload(Command::Cmd type)
+    {
+        Command &cmd = commands.get();
+        cmd.cmd = type;
+        Payload &payload = payloads.get();
+        cmd.args.payloadIndex = &payload - payloads.cbegin();
+        return payload;
+    }
+
+    void discardLastPayload()
+    {
+        Q_ASSERT(commands.end()[-1].args.payloadIndex == payloads.end() - payloads.begin() - 1);
+        commands.unget();
+        payloads.unget();
+    }
+
     PassType recordingPass;
     double lastGpuTime = 0;
     QRhiRenderTarget *currentTarget;
+    QSize passPixelSize;
+    std::optional<QRhiViewport> currentViewport;
+    std::optional<QRhiScissor> currentScissor;
     QRhiGraphicsPipeline *currentGraphicsPipeline;
     QRhiComputePipeline *currentComputePipeline;
     uint currentPipelineGeneration;
@@ -667,6 +708,7 @@ struct QD3D11CommandBuffer : public QRhiCommandBuffer
     }
     void resetCommands() {
         commands.reset();
+        payloads.reset();
         pushConstantPool.clear();
         dataRetainPool.clear();
         bufferDataRetainPool.clear();
@@ -683,6 +725,8 @@ struct QD3D11CommandBuffer : public QRhiCommandBuffer
         resetCachedState();
     }
     void resetCachedState() {
+        currentViewport.reset();
+        currentScissor.reset();
         currentGraphicsPipeline = nullptr;
         currentComputePipeline = nullptr;
         currentPipelineGeneration = 0;

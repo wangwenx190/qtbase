@@ -113,23 +113,26 @@
 */
 - (CALayer *)makeBackingLayer
 {
+#if QT_CONFIG(opengl) && QT_CONFIG(egl)
+    const auto *integration = QCocoaIntegration::instance();
+    if (m_platformWindow && m_platformWindow->window()->surfaceType() == QSurface::OpenGLSurface
+        && integration && integration->usesAngle()) {
+        // ANGLE manages drawable acquisition and presentation itself.
+        return [CAMetalLayer layer];
+    }
+#endif
     if ([self shouldUseMetalLayer]) {
-        // Check if Metal is supported. If it isn't then it's most likely
-        // too late at this point and the QWindow will be non-functional,
-        // but we can at least print a warning.
-        if ([MTLCreateSystemDefaultDevice() autorelease]) {
-            static bool allowPresentsWithTransaction =
-                !qEnvironmentVariableIsSet("QT_MTL_NO_TRANSACTION");
-            // Vulkan emulations on top of Metal, such as MoltenVK, are not
-            // prepared for Qt's way of handling Metal presentation.
-            const bool isVulkanSurface =
-                m_platformWindow->window()->surfaceType() == QSurface::VulkanSurface;
-            return allowPresentsWithTransaction && !isVulkanSurface ?
-                [QMetalLayer layer] : [CAMetalLayer layer];
-        } else {
-            qCWarning(lcQpaDrawing) << "Failed to create QWindow::MetalSurface."
-                << "Metal is not supported by any of the GPUs in this system.";
+        const auto surfaceType = m_platformWindow->window()->surfaceType();
+        if (surfaceType == QSurface::MetalSurface) {
+            static const bool allowPresentsWithTransaction =
+                    !qEnvironmentVariableIsSet("QT_MTL_NO_TRANSACTION");
+            // On macOS a CAMetalLayer can be created without a device. QRhi
+            // validates and binds the device before it requests a drawable.
+            return allowPresentsWithTransaction ? [QMetalLayer layer] : [CAMetalLayer layer];
         }
+
+        // MoltenVK supplies the device and manages its own presentation.
+        return [CAMetalLayer layer];
     }
 
     // We handle drawing via displayLayer instead of drawRect or updateLayer,
@@ -186,6 +189,8 @@
         // where it doesn't.
         layer.backgroundColor = NSColor.magentaColor.CGColor;
     }
+    if (NSThread.isMainThread)
+        m_platformWindow->updateStartupBackgroundLayer(m_platformWindow->contentLayer());
 }
 
 // ----------------------- Layer updates -----------------------
@@ -327,6 +332,9 @@
         dispatch_async(dispatch_get_main_queue(), ^{ self.needsDisplay = YES; });
         return;
     }
+
+    if (m_platformWindow->deferStartupExpose())
+        return;
 
     const auto handleExposeEvent = [&]{
         const auto bounds = QRectF::fromCGRect(self.bounds).toRect();

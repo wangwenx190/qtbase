@@ -38,7 +38,7 @@ public:
         fileicon = new QPushButton(Form);
         fileicon->setObjectName("fileicon");
         QIcon icon;
-        icon.addFile(QString::fromUtf8("image1.png"), QSize(), QIcon::Mode::Normal, QIcon::State::Off);
+        icon.addFile(QStringLiteral("image1.png"), QSize(), QIcon::Mode::Normal, QIcon::State::Off);
         fileicon->setIcon(icon);
 
         verticalLayout->addWidget(fileicon);
@@ -46,11 +46,11 @@ public:
         fileandthemeicon = new QPushButton(Form);
         fileandthemeicon->setObjectName("fileandthemeicon");
         QIcon icon1;
-        QString iconThemeName = QString::fromUtf8("edit-copy");
+        QString iconThemeName = QStringLiteral("edit-copy");
         if (QIcon::hasThemeIcon(iconThemeName)) {
             icon1 = QIcon::fromTheme(iconThemeName);
         } else {
-            icon1.addFile(QString::fromUtf8("image7.png"), QSize(), QIcon::Mode::Normal, QIcon::State::Off);
+            icon1.addFile(QStringLiteral("image7.png"), QSize(), QIcon::Mode::Normal, QIcon::State::Off);
         }
         fileandthemeicon->setIcon(icon1);
 
@@ -58,7 +58,7 @@ public:
 
         themeicon = new QPushButton(Form);
         themeicon->setObjectName("themeicon");
-        QIcon icon2(QIcon::fromTheme(QString::fromUtf8("edit-copy")));
+        QIcon icon2(QIcon::fromTheme(QStringLiteral("edit-copy")));
         themeicon->setIcon(icon2);
 
         verticalLayout->addWidget(themeicon);
@@ -76,7 +76,7 @@ public:
         if (QIcon::hasThemeIcon(QIcon::ThemeIcon::EditCopy)) {
             icon4 = QIcon::fromTheme(QIcon::ThemeIcon::EditCopy);
         } else {
-            icon4.addFile(QString::fromUtf8("image7.png"), QSize(), QIcon::Mode::Normal, QIcon::State::Off);
+            icon4.addFile(QStringLiteral("image7.png"), QSize(), QIcon::Mode::Normal, QIcon::State::Off);
         }
         fileandthemeenum->setIcon(icon4);
 

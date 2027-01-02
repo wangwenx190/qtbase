@@ -130,6 +130,7 @@ private slots:
     void equal_range();
 
     void insert();
+    void sharedEndHint();
     void insertMap();
     void checkMostLeftNode();
     void initializerList();
@@ -2338,6 +2339,17 @@ void tst_QMap::equal_range()
     QCOMPARE(map.count(1), 2);
 }
 
+void tst_QMap::sharedEndHint()
+{
+    QMap<int, QString> map{{1, QStringLiteral("a")}, {2, QStringLiteral("b")}};
+    const auto copy = map;
+    const auto result = map.insert(map.cend(), 1, copy[2]);
+    QCOMPARE(result.key(), 1);
+    QCOMPARE(result.value(), QStringLiteral("b"));
+    QCOMPARE(copy[1], QStringLiteral("a"));
+    QCOMPARE(map.size(), 2);
+}
+
 void tst_QMap::insert()
 {
     QMap<QString, float> map;
@@ -2496,6 +2508,31 @@ void testDetachWhenInsert()
 
 void tst_QMap::insertMap()
 {
+    // Merging a smaller map must replace the actual key, not just its
+    // value, when two keys compare equivalent.
+    struct Key {
+        int id, version;
+        bool operator<(const Key &other) const { return id < other.id; }
+    };
+    for (bool moveSource : {false, true}) {
+        QMap<Key, int> target;
+        for (int i = 0; i < 32; ++i)
+            target.insert(Key{i, 1}, i);
+        QMap<Key, int> source;
+        source.insert(Key{10, 2}, 99);
+        source.insert(Key{32, 2}, 11);
+        if (moveSource)
+            target.insert(std::move(source));
+        else
+            target.insert(source);
+        QCOMPARE(target.size(), 33);
+        const auto it = target.constFind(Key{10, 1});
+        QVERIFY(it != target.cend());
+        QCOMPARE(it.key().version, 2);
+        QCOMPARE(it.value(), 99);
+        QCOMPARE(target.value(Key{32, 1}), 11);
+    }
+
     {
         QMap<int, int> map1;
         QMap<int, int> map2;
@@ -2805,6 +2842,17 @@ void tst_QMap::testInsertMultiWithHint()
 
 void tst_QMap::eraseValidIteratorOnSharedMap()
 {
+    {
+        QMap<int, int> map{{1, 10}, {2, 20}, {3, 30}};
+        const auto original = map;
+        QCOMPARE(map.remove(4), 0);
+        QVERIFY(map.isSharedWith(original));
+        const auto next = map.erase(map.cbegin(), std::next(map.cbegin(), 2));
+        QVERIFY(next != map.cend());
+        QCOMPARE(next.key(), 3);
+        QCOMPARE(original.size(), 3);
+    }
+
     QMultiMap<int, int> a, b;
     a.insert(10, 10);
     a.insert(10, 40);

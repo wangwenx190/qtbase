@@ -1845,6 +1845,18 @@ void QCoreApplicationPrivate::sendPostedEvents(QObject *receiver, int event_type
                 data->postEventList.insertionOffset -= data->postEventList.startOffset;
                 Q_ASSERT(data->postEventList.insertionOffset >= 0);
                 data->postEventList.startOffset = 0;
+            } else if (!data->postEventList.recursion) {
+                // A filtered drain uses a local cursor. Reclaim its consumed
+                // prefix too, or repeated drains rescan all previous events.
+                // Nested deliveries still have live indices into the list.
+                auto &list = data->postEventList;
+                qsizetype consumed = 0;
+                while (consumed < list.size() && !list.at(consumed).event)
+                    ++consumed;
+                if (consumed) {
+                    list.erase(list.begin(), list.begin() + consumed);
+                    list.insertionOffset = qMax(qsizetype(0), list.insertionOffset - consumed);
+                }
             }
         }
     };

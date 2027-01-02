@@ -1,0 +1,17 @@
+{
+    "Id": "lzma-sdk",
+    "Name": "LZMA SDK",
+    "QDocModule": "qtcore",
+    "QtUsage": "Used for LZMA-Alone and XZ (LZMA2) compression and decompression in Qt Core and rcc.",
+    "SecurityCritical": true,
+
+    "Description": "C codecs for LZMA and LZMA2, including the XZ container.",
+    "Homepage": "https://www.7-zip.org/sdk.html",
+    "Version": "26.07",
+    "DownloadLocation": "https://github.com/ip7z/7zip/tree/c1cca6e5e2f62b5db537c5ab7c2d918e6718cc9b",
+    "PURL": "pkg:github/ip7z/7zip@c1cca6e5e2f62b5db537c5ab7c2d918e6718cc9b",
+
+    "License": "Public Domain",
+    "LicenseId": "LicenseRef-Public-Domain",
+    "Copyright": "Written and placed in the public domain by Igor Pavlov."
+}

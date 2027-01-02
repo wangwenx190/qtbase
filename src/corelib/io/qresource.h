@@ -16,6 +16,7 @@ QT_BEGIN_NAMESPACE
 
 
 class QResourcePrivate;
+class QIODevice;
 
 class Q_CORE_EXPORT QResource
 {
@@ -23,7 +24,9 @@ public:
     enum Compression {
         NoCompression,
         ZlibCompression,
-        ZstdCompression
+        ZstdCompression,
+        LzmaCompression,
+        Lzma2Compression
     };
 
     QResource(const QString &file = QString(), const QLocale &locale = QLocale());
@@ -43,6 +46,7 @@ public:
     const uchar *data() const;
     qint64 uncompressedSize() const;
     QByteArray uncompressedData() const;
+    bool writeUncompressed(QIODevice &destination, QString *error = nullptr) const;
     QDateTime lastModified() const;
 
     static bool registerResource(const QString &rccFilename, const QString &resourceRoot=QString());

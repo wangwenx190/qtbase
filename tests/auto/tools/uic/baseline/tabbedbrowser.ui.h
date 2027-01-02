@@ -87,7 +87,7 @@ public:
         toolClose = new QToolButton(frameFind);
         toolClose->setObjectName("toolClose");
         QIcon icon;
-        icon.addFile(QString::fromUtf8(":/qt-project.org/assistant/images/close.png"), QSize(), QIcon::Mode::Normal, QIcon::State::Off);
+        icon.addFile(QStringLiteral(":/qt-project.org/assistant/images/close.png"), QSize(), QIcon::Mode::Normal, QIcon::State::Off);
         toolClose->setIcon(icon);
         toolClose->setAutoRaise(true);
 
@@ -107,7 +107,7 @@ public:
         toolPrevious = new QToolButton(frameFind);
         toolPrevious->setObjectName("toolPrevious");
         QIcon icon1;
-        icon1.addFile(QString::fromUtf8(":/qt-project.org/assistant/images/win/previous.png"), QSize(), QIcon::Mode::Normal, QIcon::State::Off);
+        icon1.addFile(QStringLiteral(":/qt-project.org/assistant/images/win/previous.png"), QSize(), QIcon::Mode::Normal, QIcon::State::Off);
         toolPrevious->setIcon(icon1);
         toolPrevious->setToolButtonStyle(Qt::ToolButtonStyle::ToolButtonTextBesideIcon);
         toolPrevious->setAutoRaise(true);
@@ -118,7 +118,7 @@ public:
         toolNext->setObjectName("toolNext");
         toolNext->setMinimumSize(QSize(0, 0));
         QIcon icon2;
-        icon2.addFile(QString::fromUtf8(":/qt-project.org/assistant/images/win/next.png"), QSize(), QIcon::Mode::Normal, QIcon::State::Off);
+        icon2.addFile(QStringLiteral(":/qt-project.org/assistant/images/win/next.png"), QSize(), QIcon::Mode::Normal, QIcon::State::Off);
         toolNext->setIcon(icon2);
         toolNext->setToolButtonStyle(Qt::ToolButtonStyle::ToolButtonTextBesideIcon);
         toolNext->setAutoRaise(true);

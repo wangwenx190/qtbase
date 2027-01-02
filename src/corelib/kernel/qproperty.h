@@ -363,7 +363,7 @@ class QProperty : public QPropertyData<T>
     bool is_equal(const T &v)
     {
         if constexpr (QTypeTraits::has_operator_equal_v<T>) {
-            if (v == this->val)
+            if (QtPrivate::propertyValuesEqual(v, this->val))
                 return true;
         }
         return false;
@@ -1187,7 +1187,7 @@ public:
         auto *bd = qGetBindingStorage(owner())->bindingData(this);
         if (bd)
             bd->removeBinding();
-        if (this->val == t)
+        if (QtPrivate::propertyValuesEqual(this->val, t))
             return;
         this->val = t;
         notify(bd);
@@ -1203,7 +1203,7 @@ public:
         auto *bd = qGetBindingStorage(owner())->bindingData(this);
         if (bd)
             bd->removeBinding();
-        if (this->val == t)
+        if (QtPrivate::propertyValuesEqual(this->val, t))
             return;
         this->val = std::move(t);
         notify(bd);

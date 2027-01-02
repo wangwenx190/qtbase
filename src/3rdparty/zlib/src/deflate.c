@@ -51,8 +51,8 @@
 
 #include "deflate.h"
 
-const char deflate_copyright[] =
-   " deflate 1.4 Copyright 1995-2026 Jean-loup Gailly and Mark Adler ";
+Z_KEEP const char deflate_copyright[] =
+   " deflate 1.4.0.1 Copyright 1995-2026 Jean-loup Gailly and Mark Adler ";
 /*
   If you use the zlib library in a product, an acknowledgment is welcome
   in the documentation of your product. If for some reason you cannot

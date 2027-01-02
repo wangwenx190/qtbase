@@ -271,14 +271,35 @@ struct Span {
     {
         freeData();
     }
+    // Group the bucket offsets without changing their iteration order.
+    // The high bit is set only for unused slots. The visitor must not
+    // insert, erase or move offsets within the span.
+    template <typename F>
+    void forEachOccupied(F visit) const
+    {
+        static_assert(SpanConstants::NEntries == 128 && SpanConstants::UnusedEntry == 0xff);
+        for (size_t j = 0; j < SpanConstants::NEntries; j += 8) {
+            quint64 word;
+            memcpy(&word, offsets + j, sizeof(word));
+            quint64 live = ~word & Q_UINT64_C(0x8080808080808080);
+            while (live) {
+#if Q_BYTE_ORDER == Q_LITTLE_ENDIAN
+                const unsigned index = qCountTrailingZeroBits(live) / 8;
+                live &= live - 1;
+#else
+                const unsigned index = qCountLeadingZeroBits(live) / 8;
+                live ^= Q_UINT64_C(0x8000000000000000) >> (index * 8);
+#endif
+                visit(j + index);
+            }
+        }
+    }
+
     void freeData() noexcept(std::is_nothrow_destructible<Node>::value)
     {
         if (entries) {
             if constexpr (!std::is_trivially_destructible<Node>::value) {
-                for (auto o : offsets) {
-                    if (o != SpanConstants::UnusedEntry)
-                        entries[o].node().~Node();
-                }
+                forEachOccupied([&](size_t index) { entries[offsets[index]].node().~Node(); });
             }
             delete[] entries;
             entries = nullptr;
@@ -574,15 +595,28 @@ struct Data
     {
         for (size_t s = 0; s < nSpans; ++s) {
             const Span &span = other.spans[s];
-            for (size_t index = 0; index < SpanConstants::NEntries; ++index) {
-                if (!span.hasNode(index))
+            if constexpr (!Resized && std::is_trivially_copyable_v<Node>) {
+                if (!span.allocated)
                     continue;
+                // Preserve bucket indices and the embedded free list on detach.
+                Span &dest = spans[s];
+                dest.entries = new typename Span::Entry[span.allocated];
+                dest.allocated = span.allocated;
+                dest.nextFree = span.nextFree;
+                memcpy(dest.offsets, span.offsets, sizeof(span.offsets));
+                memcpy(dest.entries, span.entries, span.allocated * sizeof(typename Span::Entry));
+                continue;
+            }
+            if (!span.entries)
+                continue;
+            span.forEachOccupied([&](size_t index) {
                 const Node &n = span.at(index);
-                auto it = Resized ? findBucket(n.key) : Bucket { spans + s, index };
+                auto it = Resized ? findEmptyBucket(QHashPrivate::calculateHash(n.key, seed))
+                                  : Bucket { spans + s, index };
                 Q_ASSERT(it.isUnused());
                 Node *newNode = it.insert();
                 new (newNode) Node(n);
-            }
+            });
         }
     }
 
@@ -632,8 +666,27 @@ struct Data
         return iterator{this, other.bucket};
     }
 
+    // Process occupied offsets in bucket order, in groups of eight.
+    // Keep the mask local: unlike a public iterator this traversal cannot
+    // be interrupted by a caller mutating the table between increments.
+    template <typename T>
+    QList<T> collect(T Node::*member) const
+    {
+        QList<T> result;
+        if (!size)
+            return result;
+        result.reserve(qsizetype(size));
+        for (size_t i = 0; i < numBuckets / SpanConstants::NEntries; ++i) {
+            const auto &span = spans[i];
+            span.forEachOccupied([&](size_t index) { result.append(span.at(index).*member); });
+        }
+        return result;
+    }
+
     iterator begin() const noexcept
     {
+        if (!size)
+            return end();
         iterator it{ this, 0 };
         if (it.isUnused())
             ++it;
@@ -659,16 +712,34 @@ struct Data
 
         for (size_t s = 0; s < oldNSpans; ++s) {
             Span &span = oldSpans[s];
-            for (size_t index = 0; index < SpanConstants::NEntries; ++index) {
-                if (!span.hasNode(index))
-                    continue;
+            if (!span.entries)
+                continue;
+            auto transfer = [&](size_t index) {
                 Node &n = span.at(index);
-                auto it = findBucket(n.key);
+                auto it = findEmptyBucket(QHashPrivate::calculateHash(n.key, seed));
                 Q_ASSERT(it.isUnused());
                 Node *newNode = it.insert();
-                new (newNode) Node(std::move(n));
+                if constexpr (isRelocatable_v<Node>)
+                    memcpy(static_cast<void *>(newNode), &n, sizeof(Node));
+                else
+                    new (newNode) Node(std::move(n));
+            };
+            if constexpr (std::is_trivially_copyable_v<Node>) {
+                // Simple keys and values benefit from the shorter scalar loop.
+                for (size_t index = 0; index < SpanConstants::NEntries; ++index) {
+                    if (span.hasNode(index))
+                        transfer(index);
+                }
+            } else {
+                span.forEachOccupied(transfer);
             }
-            span.freeData();
+            if constexpr (isRelocatable_v<Node>) {
+                // Ownership has transferred. Do not destroy the sources.
+                delete[] span.entries;
+                span.entries = nullptr;
+            } else {
+                span.freeData();
+            }
         }
         delete[] oldSpans;
     }
@@ -688,6 +759,16 @@ struct Data
     bool shouldGrow() const noexcept
     {
         return size >= (numBuckets >> 1);
+    }
+
+    // Rebuilding a table (or growing after a failed lookup) cannot introduce
+    // duplicates. Only touch the offset array while probing for space.
+    Bucket findEmptyBucket(size_t hash) const noexcept
+    {
+        Bucket bucket(this, GrowthPolicy::bucketForHash(numBuckets, hash));
+        while (!bucket.isUnused())
+            bucket.advanceWrapped(this);
+        return bucket;
     }
 
     template <typename K> Bucket findBucket(const K &key) const noexcept
@@ -742,7 +823,7 @@ struct Data
         }
         if (shouldGrow()) {
             rehash(size + 1);
-            it = findBucketWithHash(key, hash); // need to get a new iterator after rehashing
+            it = findEmptyBucket(hash);
         }
         Q_ASSERT(it.span != nullptr);
         Q_ASSERT(it.isUnused());
@@ -757,32 +838,28 @@ struct Data
         bucket.span->erase(bucket.index);
         --size;
 
-        // re-insert the following entries to avoid holes
+        // Shift a displaced entry back iff its probe sequence crosses the
+        // hole. Modular distances also cover clusters wrapping past bucket 0.
+        const size_t mask = numBuckets - 1;
         Bucket next = bucket;
-        while (true) {
+        for (;;) {
             next.advanceWrapped(this);
-            size_t offset = next.offset();
+            const size_t offset = next.offset();
             if (offset == SpanConstants::UnusedEntry)
                 return;
-            size_t hash = QHashPrivate::calculateHash(next.nodeAtOffset(offset).key, seed);
-            Bucket newBucket(this, GrowthPolicy::bucketForHash(numBuckets, hash));
-            while (true) {
-                if (newBucket == next) {
-                    // nothing to do, item is at the right plae
-                    break;
-                } else if (newBucket == bucket) {
-                    // move into the hole we created earlier
-                    if (next.span == bucket.span) {
-                        bucket.span->moveLocal(next.index, bucket.index);
-                    } else {
-                        // move between spans, more expensive
-                        bucket.span->moveFromSpan(*next.span, next.index, bucket.index);
-                    }
-                    bucket = next;
-                    break;
-                }
-                newBucket.advanceWrapped(this);
-            }
+            const size_t hash = QHashPrivate::calculateHash(next.nodeAtOffset(offset).key, seed);
+            const Bucket home(this, hash & mask);
+            if (home == next)
+                continue;
+            const size_t hole = bucket.toBucketIndex(this);
+            const size_t i = next.toBucketIndex(this);
+            if (((i - hash) & mask) < ((i - hole) & mask))
+                continue;
+            if (next.span == bucket.span)
+                bucket.span->moveLocal(next.index, bucket.index);
+            else
+                bucket.span->moveFromSpan(*next.span, next.index, bucket.index);
+            bucket = next;
         }
     }
 
@@ -1032,12 +1109,11 @@ private:
         if (isEmpty()) // prevents detaching shared null
             return T();
         auto it = d->findBucket(key);
+        if (it.isUnused())
+            return T();
         size_t bucket = it.toBucketIndex(d);
         detach();
         it = typename Data::Bucket(d, bucket); // reattach in case of detach
-
-        if (it.isUnused())
-            return T();
 
         const auto eraser = qScopeGuard([&] { d->erase(it); });
         return it.node()->takeValue();
@@ -1124,7 +1200,7 @@ public:
         return value(key);
     }
 
-    QList<Key> keys() const { return QList<Key>(keyBegin(), keyEnd()); }
+    QList<Key> keys() const { return d ? d->collect(&Node::key) : QList<Key>(); }
     QList<Key> keys(const T &value) const
     {
         QList<Key> res;
@@ -1136,7 +1212,7 @@ public:
         }
         return res;
     }
-    QList<T> values() const { return QList<T>(begin(), end()); }
+    QList<T> values() const { return d ? d->collect(&Node::value) : QList<T>(); }
 
     class iterator
     {
@@ -1478,7 +1554,7 @@ private:
 
             // Must detach from detachGuard
             d = resized ? Data::detached(d, d->size + 1) : Data::detached(d);
-            bucket = resized ? d->findBucketWithHash(key, hash) : typename Data::Bucket(d, bucketIndex);
+            bucket = resized ? d->findEmptyBucket(hash) : typename Data::Bucket(d, bucketIndex);
         }
         if (shouldInsert) {
             Node *n = bucket.insert();
@@ -1861,12 +1937,11 @@ private:
         if (isEmpty()) // prevents detaching shared null
             return 0;
         auto it = d->findBucket(key);
+        if (it.isUnused())
+            return 0;
         size_t bucket = it.toBucketIndex(d);
         detach();
         it = typename Data::Bucket(d, bucket); // reattach in case of detach
-
-        if (it.isUnused())
-            return 0;
         qsizetype n = Node::freeChain(it.node());
         m_size -= n;
         Q_ASSERT(m_size >= 0);
@@ -1891,12 +1966,11 @@ private:
         if (isEmpty()) // prevents detaching shared null
             return T();
         auto it = d->findBucket(key);
+        if (it.isUnused())
+            return T();
         size_t bucket = it.toBucketIndex(d);
         detach();
         it = typename Data::Bucket(d, bucket); // reattach in case of detach
-
-        if (it.isUnused())
-            return T();
         Chain *e = it.node()->value;
         Q_ASSERT(e);
         T t = std::move(e->value);
@@ -2407,12 +2481,11 @@ private:
         if (isEmpty()) // prevents detaching shared null
             return 0;
         auto it = d->findBucket(key);
+        if (it.isUnused())
+            return 0;
         size_t bucket = it.toBucketIndex(d);
         detach();
         it = typename Data::Bucket(d, bucket); // reattach in case of detach
-
-        if (it.isUnused())
-            return 0;
         qsizetype n = 0;
         Chain **e = &it.node()->value;
         while (*e) {

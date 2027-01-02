@@ -21,6 +21,7 @@
 QT_REQUIRE_CONFIG(directwrite3);
 
 #include "qwindowsfontdatabase_p.h"
+#include <QtCore/private/qcomptr_p.h>
 #include <QtCore/qloggingcategory.h>
 #include <QtCore/qset.h>
 #include <dwrite_3.h>
@@ -35,6 +36,7 @@ public:
     ~QWindowsDirectWriteFontDatabase() override;
 
     void populateFontDatabase() override;
+    bool populateAdditionalFontFamilies() override;
     void populateFamily(const QString &familyName) override;
     bool populateFamilyAliases(const QString &missingFamily) override;
     QFontEngine *fontEngine(const QFontDef &fontDef, void *handle) override;
@@ -55,7 +57,7 @@ public:
 
     bool hasPopulatedFont(const QString &fontFamily) const
     {
-        return m_populatedFonts.contains(fontFamily);
+        return m_fontFamilies.contains(fontFamily.toCaseFolded());
     }
 
     static QFont::Stretch fromDirectWriteStretch(DWRITE_FONT_STRETCH stretch);
@@ -69,18 +71,21 @@ private:
     friend class QWindowsFontEngineDirectWrite;
     static QString localeString(IDWriteLocalizedStrings *names, wchar_t localeName[]);
 
-    template<typename T>
+    template<bool IncludeStyleNames, typename T, typename Register>
     static void collectAdditionalNames(T *fontFace,
-                                       wchar_t *defaultLocale,
-                                       wchar_t *englishLocale,
-                                       std::function<void(const QString &, const QString &)> registerFamily);
+                                       wchar_t *defaultLocale, wchar_t *englishLocale,
+                                       Register registerFamily);
 
     QSupportedWritingSystems supportedWritingSystems(IDWriteFontFace *face) const;
     bool supportedWritingSystems(IDWriteFont *font, IDWriteGdiInterop1 *gdiInterop1,
                                  QSupportedWritingSystems *writingSystems) const;
+    void registerFamilyName(const QString &familyName, const ComPtr<IDWriteFontFamily2> &family);
 
-    QHash<QString, IDWriteFontFamily *> m_populatedFonts;
+    // Keep the initial collection until the deferred name pass completes.
+    ComPtr<IDWriteFontCollection2> m_fontCollection;
+    QHash<QString, ComPtr<IDWriteFontFamily2>> m_fontFamilies;
     QSet<QString> m_populatedBitmapFonts;
+    bool m_pendingAdditionalFamilies = true;
 };
 
 QT_END_NAMESPACE

@@ -1334,6 +1334,8 @@ function(qt_internal_create_tracepoints name tracepoints_file)
     set(header_filename "${provider_name}_tracepoints_p.h")
     set(header_path "${CMAKE_CURRENT_BINARY_DIR}/${header_filename}")
 
+    # Keep only the no-op headers required by instrumented source files.
+    #[=[
     if(QT_FEATURE_lttng
             OR QT_FEATURE_etw
             OR QT_FEATURE_hitrace
@@ -1377,20 +1379,21 @@ function(qt_internal_create_tracepoints name tracepoints_file)
             VERBATIM)
         add_custom_target(${name}_tracepoints_header DEPENDS "${header_path}")
         add_dependencies(${name} ${name}_tracepoints_header)
-    else()
-        qt_configure_file(OUTPUT "${header_path}" CONTENT "#include <private/qtrace_p.h>\n")
     endif()
+    ]=]
+    qt_configure_file(OUTPUT "${header_path}" CONTENT "#include <private/qtrace_p.h>\n")
 endfunction()
 
 function(qt_internal_generate_tracepoints name provider)
-    cmake_parse_arguments(arg "" "" "SOURCES" ${ARGN} )
     set(provider_name ${provider})
     string(PREPEND provider_name "qt")
-    set(tracepoint_filename "${provider_name}.tracepoints")
-    set(tracepoints_path "${CMAKE_CURRENT_BINARY_DIR}/${tracepoint_filename}")
     set(header_filename "${provider_name}_tracepoints_p.h")
     set(header_path "${CMAKE_CURRENT_BINARY_DIR}/${header_filename}")
 
+    #[=[
+    cmake_parse_arguments(arg "" "" "SOURCES" ${ARGN} )
+    set(tracepoint_filename "${provider_name}.tracepoints")
+    set(tracepoints_path "${CMAKE_CURRENT_BINARY_DIR}/${tracepoint_filename}")
     if(QT_FEATURE_lttng
             OR QT_FEATURE_etw
             OR QT_FEATURE_hitrace
@@ -1464,9 +1467,9 @@ function(qt_internal_generate_tracepoints name provider)
             VERBATIM)
         add_custom_target(${name}_${provider_name}_tracepoints_header DEPENDS "${header_path}")
         add_dependencies(${name} ${name}_${provider_name}_tracepoints_header)
-    else()
-        qt_configure_file(OUTPUT "${header_path}" CONTENT "#include <private/qtrace_p.h>\n")
     endif()
+    ]=]
+    qt_configure_file(OUTPUT "${header_path}" CONTENT "#include <private/qtrace_p.h>\n")
 endfunction()
 
 function(qt_internal_set_compile_pdb_names target)
@@ -2157,6 +2160,117 @@ function(qt_internal_workaround_static_lib_gcc_lto_issue target)
 
         target_compile_options("${target}" PRIVATE "${flag_wrapped}")
     endif()
+endfunction()
+
+# Use Clang's full LTO and virtual call optimization on final Qt binaries.
+# Do not put bitcode in shipped static libraries by default: consumers of those
+# archives may use a different compiler or linker.
+function(qt_internal_enable_clang_release_lto target)
+    if(NOT CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|AppleClang)$")
+        return()
+    endif()
+    get_target_property(target_type "${target}" TYPE)
+    if(NOT target_type MATCHES "^(SHARED_LIBRARY|MODULE_LIBRARY|EXECUTABLE)$")
+        return()
+    endif()
+
+    string(TOLOWER "${PROJECT_NAME}" project_name_lower)
+    if(QT_FORCE_NO_LTO_${target} OR QT_FORCE_NO_LTO_${project_name_lower})
+        return()
+    endif()
+
+    set(active_configs ${CMAKE_BUILD_TYPE} ${CMAKE_CONFIGURATION_TYPES})
+    list(TRANSFORM active_configs TOUPPER)
+    set(lto_configs "")
+    foreach(config IN ITEMS Release RelWithDebInfo MinSizeRel)
+        string(TOUPPER "${config}" uc_config)
+        if(NOT uc_config IN_LIST active_configs)
+            continue()
+        endif()
+        get_property(ipo_set TARGET "${target}" PROPERTY
+            INTERPROCEDURAL_OPTIMIZATION_${uc_config} SET)
+        if(ipo_set)
+            get_property(ipo TARGET "${target}" PROPERTY INTERPROCEDURAL_OPTIMIZATION_${uc_config})
+        else()
+            get_property(ipo_set TARGET "${target}" PROPERTY INTERPROCEDURAL_OPTIMIZATION SET)
+            if(ipo_set)
+                get_property(ipo TARGET "${target}" PROPERTY INTERPROCEDURAL_OPTIMIZATION)
+            else()
+                # Qt's Android defaults use -Oz without explicitly requested IPO.
+                # Preserve that combination (see QTBUG-89472).
+                set(ipo ON)
+                if(ANDROID)
+                    set(ipo OFF)
+                endif()
+            endif()
+        endif()
+        if(ipo)
+            list(APPEND lto_configs "${config}")
+        endif()
+    endforeach()
+    if(NOT lto_configs)
+        return()
+    endif()
+
+    set(lto_languages CXX)
+    foreach(lang IN ITEMS C OBJC OBJCXX)
+        if(CMAKE_${lang}_COMPILER_LOADED)
+            # Use bitcode only when the enabled language compilers agree.
+            if(NOT "${CMAKE_${lang}_COMPILER_ID}" STREQUAL "${CMAKE_CXX_COMPILER_ID}"
+                    OR NOT "${CMAKE_${lang}_COMPILER_VERSION}" VERSION_EQUAL
+                        "${CMAKE_CXX_COMPILER_VERSION}"
+                    OR (CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC"
+                        AND NOT CMAKE_${lang}_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC"))
+                return()
+            endif()
+            list(APPEND lto_languages "${lang}")
+        endif()
+    endforeach()
+
+    set(lto_compile_flag "-flto=full")
+    set(lto_link_flag "-flto=full")
+    set(vtable_flags "-fwhole-program-vtables" "-fvirtual-function-elimination")
+    if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+        # Native COFF objects (e.g. QtLibraryInfo) can call virtual functions
+        # emitted in bitcode (e.g. qtpaths' std::function). lld-link cannot
+        # see these calls when eliminating virtual functions during full LTO.
+        list(REMOVE_ITEM vtable_flags "-fvirtual-function-elimination")
+        string(PREPEND lto_compile_flag "/clang:")
+        list(TRANSFORM vtable_flags PREPEND "/clang:")
+        # The MSVC runtime can supply implementations absent from the bitcode
+        # (notably std::pmr::new_delete_resource). Check before devirtualizing.
+        unset(lto_link_flag)
+        if(NOT CMAKE_EXE_LINKER_FLAGS MATCHES "wholeprogramdevirt-check")
+            set(lto_link_flag "-mllvm:-wholeprogramdevirt-check=fallback")
+        endif()
+    endif()
+    include(CheckCXXCompilerFlag)
+    include(CMakePushCheckState)
+    cmake_push_check_state()
+    set(CMAKE_TRY_COMPILE_TARGET_TYPE EXECUTABLE)
+    list(APPEND CMAKE_REQUIRED_LINK_OPTIONS ${lto_link_flag})
+    check_cxx_compiler_flag("${lto_compile_flag};${vtable_flags}"
+        QT_CLANG_SUPPORTS_FULL_LTO_WITH_VTABLE_FLAGS)
+    cmake_pop_check_state()
+    if(NOT QT_CLANG_SUPPORTS_FULL_LTO_WITH_VTABLE_FLAGS)
+        return()
+    endif()
+
+    # CMake's Clang IPO normally selects ThinLTO. Override it only in these
+    # configurations and pass the same full-LTO mode to every C-family source.
+    list(JOIN lto_languages "," lto_languages)
+    foreach(config IN LISTS lto_configs)
+        string(TOUPPER "${config}" uc_config)
+        set_property(TARGET "${target}" PROPERTY INTERPROCEDURAL_OPTIMIZATION_${uc_config} OFF)
+        target_compile_options("${target}" PRIVATE
+            "$<$<AND:$<CONFIG:${config}>,$<COMPILE_LANGUAGE:${lto_languages}>>:${lto_compile_flag}>"
+            # Do not override the LTO visibility of exported Qt and plugin interfaces.
+            "$<$<AND:$<CONFIG:${config}>,$<COMPILE_LANGUAGE:CXX,OBJCXX>>:${vtable_flags}>"
+        )
+        if(lto_link_flag)
+            target_link_options("${target}" PRIVATE "$<$<CONFIG:${config}>:${lto_link_flag}>")
+        endif()
+    endforeach()
 endfunction()
 
 # Enable LTO for the debug configuration of optimized tool or library targets.

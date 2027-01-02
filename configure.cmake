@@ -7,20 +7,6 @@
 
 #### Libraries
 
-qt_find_package(WrapSystemZLIB 1.0.8 MODULE
-    PROVIDED_TARGETS WrapSystemZLIB::WrapSystemZLIB MODULE_NAME global QMAKE_LIB zlib
-    VCPKG_PORT zlib
-)
-# Work around global target promotion failure when WrapZLIB is used on APPLE platforms.
-# What ends up happening is that the ZLIB::ZLIB target is not promoted to global by qt_find_package,
-# then qt_find_package(WrapSystemPNG) tries to find its dependency ZLIB::ZLIB, sees it's not global
-# and tries to promote it to global, but fails because the directory scope of the PNG package is
-# different (src/gui) from where ZLIB was originally found (qtbase root).
-# To avoid that, just manually promote the target to global here.
-if(TARGET ZLIB::ZLIB)
-    set_property(TARGET ZLIB::ZLIB PROPERTY IMPORTED_GLOBAL TRUE)
-endif()
-
 # Look for Threads in the same scope as OpenSSL package, because OpenSSL sometimes depends on
 # Threads (for static OpenSSL builds) and we want to promote the target to global in the same
 # directory scope.
@@ -121,20 +107,11 @@ SSL_free(SSL_new(0));
 }
 ")
 
-qt_find_package(WrapZSTD 1.3 MODULE
-    PROVIDED_TARGETS
-        WrapZSTD::WrapZSTD
-        zstd::libzstd
-        zstd::libzstd_static
-        zstd::libzstd_shared
-    MODULE_NAME global
-    QMAKE_LIB zstd
-)
 qt_find_package(WrapDBus1 1.2 MODULE PROVIDED_TARGETS dbus-1 MODULE_NAME global QMAKE_LIB dbus)
 qt_find_package(Libudev MODULE
     PROVIDED_TARGETS PkgConfig::Libudev MODULE_NAME global QMAKE_LIB libudev)
-qt_find_package(LTTngUST MODULE PROVIDED_TARGETS LTTng::UST MODULE_NAME core QMAKE_LIB lttng-ust)
-qt_add_qmake_lib_dependency(lttng-ust libdl)
+# qt_find_package(LTTngUST MODULE PROVIDED_TARGETS LTTng::UST MODULE_NAME core QMAKE_LIB lttng-ust)
+# qt_add_qmake_lib_dependency(lttng-ust libdl)
 
 
 #### Early-evaluated, Linker-related Tests and Features
@@ -794,7 +771,7 @@ else()
     unset(__qt_uc_config)
 endif()
 qt_feature("ltcg"
-    LABEL "Using Link Time Optimization (LTCG)"
+    LABEL "Global Link Time Optimization (LTCG)"
     AUTODETECT ON
     CONDITION __qt_ltcg_detected
 )
@@ -1066,35 +1043,11 @@ qt_feature("force-bundled-libs" PRIVATE
     LABEL "Force the usage of bundled libraries"
     AUTODETECT OFF
 )
-qt_feature("system-zlib" PRIVATE SYSTEM_LIBRARY
-    LABEL "Using system zlib"
-    CONDITION WrapSystemZLIB_FOUND
-)
-qt_feature("zstd" PUBLIC
-    LABEL "Zstandard support"
-    CONDITION WrapZSTD_FOUND
-)
 qt_feature("stdlib-libcpp" PRIVATE
     LABEL "Using stdlib=libc++"
     AUTODETECT OFF
     CONDITION MINGW OR (LINUX AND NOT ANDROID)
 )
-# Check whether CMake was built with zstd support.
-# See https://gitlab.kitware.com/cmake/cmake/-/issues/21552
-if(NOT DEFINED CACHE{QT_CMAKE_ZSTD_SUPPORT})
-    set(QT_CMAKE_ZSTD_SUPPORT FALSE CACHE INTERNAL "")
-    if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.18")
-        execute_process(COMMAND "${CMAKE_COMMAND}"
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/config.tests/cmake_zstd/check_zstd.cmake"
-            WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/config.tests"
-            OUTPUT_QUIET ERROR_QUIET
-            RESULT_VARIABLE qt_check_zstd_exit_code)
-        if(qt_check_zstd_exit_code EQUAL 0)
-            set(QT_CMAKE_ZSTD_SUPPORT TRUE CACHE INTERNAL "")
-        endif()
-        unset(qt_check_zstd_exit_code)
-    endif()
-endif()
 qt_feature("thread" PUBLIC
     SECTION "Kernel"
     LABEL "Thread support"
@@ -1299,6 +1252,8 @@ qt_feature("relro_now_linker" PRIVATE
 qt_feature_config("relro_now_linker" QMAKE_PUBLIC_CONFIG)
 
 
+# Code coverage instrumentation is not built in this fork.
+#[=[
 qt_config_compile_test(gcov
     LABEL "gcov compiler flags"
     COMPILE_OPTIONS "--coverage"
@@ -1342,6 +1297,7 @@ qt_feature("coverage"
     LABEL "Coverage"
     CONDITION QT_FEATURE_coverage_gcov OR QT_FEATURE_coverage_llvm
 )
+]=]
 
 # Mark the feature as PRIVATE because we want it to be exported, but we don't want modifications
 # in the public qconfig.h header in a patch release.
@@ -1525,8 +1481,6 @@ qt_configure_add_summary_entry(ARGS "openssl")
 qt_configure_add_summary_entry(ARGS "openssl-linked")
 qt_configure_add_summary_entry(ARGS "opensslv11")
 qt_configure_add_summary_entry(ARGS "opensslv30")
-qt_configure_add_summary_entry(ARGS "system-zlib")
-qt_configure_add_summary_entry(ARGS "zstd")
 qt_configure_add_summary_entry(ARGS "thread")
 qt_configure_add_summary_entry(ARGS "android_16kb_pages")
 

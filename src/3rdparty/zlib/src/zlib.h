@@ -1,5 +1,5 @@
 /* zlib.h -- interface of the 'zlib' general purpose compression library
-  version 1.4, November 4th, 2026
+  version 1.4.0.1, November xxth, 2026
 
   Copyright (C) 1995-2026 Jean-loup Gailly and Mark Adler
 
@@ -37,20 +37,22 @@
 # include "zconf.h"
 #endif
 
-#include <qglobal.h>
-#undef ZEXTERN
-#define ZEXTERN Q_CORE_EXPORT
+#ifndef QT_BUILD_STANDALONE_ZLIB
+#  include <qglobal.h>
+#  undef ZEXTERN
+#  define ZEXTERN Q_CORE_EXPORT
+#endif
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define ZLIB_VERSION "1.4 (Qt)"
-#define ZLIB_VERNUM 0x1400
+#define ZLIB_VERSION "1.4.0.1-motley (Qt)"
+#define ZLIB_VERNUM 0x1401
 #define ZLIB_VER_MAJOR 1
 #define ZLIB_VER_MINOR 4
 #define ZLIB_VER_REVISION 0
-#define ZLIB_VER_SUBREVISION 0
+#define ZLIB_VER_SUBREVISION 1
 
 /*
     The 'zlib' compression library provides in-memory compression and
@@ -1239,7 +1241,11 @@ ZEXTERN uLong ZEXPORT zlibCompileFlags(void);
     One-time table building (smaller code, but not thread-safe if true):
      12: BUILDFIXED -- build static block decoding tables when needed
      13: DYNAMIC_CRC_TABLE -- build CRC calculation tables when needed
-     14,15: 0 (reserved)
+
+    Hardware acceleration compiled in (a processor may still lack the
+    instructions, which is not checked here):
+     14: Adler-32 vector code -- adler32() can use it
+     15: CRC-32 hardware code -- crc32() can use it
 
     Library content (indicates missing functionality):
      16: NO_GZCOMPRESS -- gz* functions cannot compress (to avoid linking
@@ -1825,7 +1831,7 @@ ZEXTERN uLong ZEXPORT adler32(uLong adler, const Bytef *buf, uInt len);
      Update a running Adler-32 checksum with the bytes buf[0..len-1] and
    return the updated checksum. An Adler-32 value is in the range of a 32-bit
    unsigned integer. If buf is Z_NULL, this function returns the required
-   initial value for the checksum.
+   initial value for the checksum. In that case, len must be zero.
 
      An Adler-32 checksum is almost as reliable as a CRC-32 but can be computed
    much faster.

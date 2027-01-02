@@ -464,8 +464,6 @@ void QWaylandDisplay::reconnect()
 
     mGlobals = GlobalHolder();
 
-    mWaylandIntegration->reset();
-
     qDeleteAll(std::exchange(mInputDevices, {}));
     mLastInputDevice = nullptr;
 
@@ -497,6 +495,10 @@ void QWaylandDisplay::reconnect()
         }
         window->reset();
     }
+
+    // Resetting windows destroys their EGL surfaces through the current
+    // integration. Keep that integration and its EGL display alive until then.
+    mWaylandIntegration->reset();
 
     if (mSyncCallback) {
         wl_callback_destroy(mSyncCallback);
